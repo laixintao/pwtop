@@ -1,6 +1,13 @@
 # pwtop
 
+[![PyPI version](https://img.shields.io/pypi/v/pwtop.svg)](https://pypi.org/project/pwtop/)
+[![Python versions](https://img.shields.io/pypi/pyversions/pwtop.svg)](https://pypi.org/project/pwtop/)
+[![CI](https://github.com/laixintao/pwtop/actions/workflows/ci.yml/badge.svg)](https://github.com/laixintao/pwtop/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/laixintao/pwtop/blob/main/LICENSE)
+
 Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powered by `ioreg` (`AppleSmartBattery`), `top`, and Python 3's standard library — **no `sudo` required**.
+
+![pwtop screenshot](https://raw.githubusercontent.com/laixintao/pwtop/main/docs/screenshot.png)
 
 ## Features
 
@@ -100,7 +107,13 @@ make patch   # or make minor / make major
 .
 ├── pyproject.toml
 ├── uv.lock
+├── Makefile
 ├── LICENSE
+├── docs/
+│   └── screenshot.png
+├── .github/workflows/
+│   ├── ci.yml
+│   └── release.yml
 ├── src/
 │   └── pwtop/
 │       ├── __init__.py
@@ -113,7 +126,8 @@ make patch   # or make minor / make major
 │       ├── i18n.py
 │       └── app.py
 └── tests/
-    └── test_pwtop.py
+    ├── test_pwtop.py
+    └── test_mac_matrix.py
 ```
 
 ## License
