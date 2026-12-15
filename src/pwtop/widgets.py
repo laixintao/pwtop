@@ -10,6 +10,7 @@ from .components import ComponentPower
 from .i18n import Strings
 from .telemetry import (
     BatteryMetrics,
+    ChargeReason,
     PowerConsumer,
     PowerSnapshot,
     PowerStatus,
@@ -355,7 +356,9 @@ def _draw_hero_cards(
     y_batt = y_bridge + 1
 
     # SYSTEM card vertically centered beside the left stack
-    sys_h = 7 if state.is_desktop or h >= 14 else 6
+    meter_h = 7 if state.is_desktop or h >= 14 else 6
+    fan_rows = min(len(snap.fans), h - meter_h)
+    sys_h = meter_h + fan_rows
     y_sys = y + max(0, (h - sys_h) // 2)
 
     # =========================================================================
@@ -568,19 +571,37 @@ def _draw_hero_cards(
         sys_frac = 0.0
         sys_sub = snap.mac_model
 
-    if sys_h >= 7:
+    if meter_h >= 7:
         canvas.draw_hbar_gradient(x_sys + 2, y_sys + 4, sys_w - 4, sys_frac, start_fg=theme.load_dim, end_fg=theme.load, track_fg=theme.track)
-    sub_y = y_sys + sys_h - 2
+    sub_y = y_sys + meter_h - 2
     if not snap.is_waiting_smc and (snap.components.cpu_w is not None or snap.components.gpu_w is not None):
         _draw_components(canvas, x_sys + 1, sub_y, sys_w - 2, snap.components, theme)
     else:
         canvas.put_centered(x_sys + 2, sub_y, sys_w - 4, sys_sub, fg=theme.muted)
 
+    # Grow within the existing top tier. RPM uses its own scale per fan.
+    fan_x, fan_w = x_sys + 2, sys_w - 4
+    for i, fan in enumerate(snap.fans[:fan_rows], 1):
+        row = sub_y + i
+        if i == fan_rows and len(snap.fans) > fan_rows:
+            remaining = len(snap.fans) - i + 1
+            more = f"+{remaining} fans" if s.lang == "en" else f"另有 {remaining} 个风扇"
+            canvas.put_centered(fan_x, row, fan_w, more, fg=theme.muted)
+            break
+        label = f"FAN {fan.number}" if s.lang == "en" else f"风扇 {fan.number}"
+        value = f"{fan.rpm} RPM"
+        label_w = canvas.put_text(fan_x, row, label, fg=theme.muted)
+        bar_w = fan_w - label_w - len(value) - 2
+        if fan.maximum and bar_w >= 2:
+            canvas.draw_hbar_gradient(fan_x + label_w + 1, row, bar_w, fan.rpm / fan.maximum,
+                                      theme.accent_dim, theme.accent, theme.track)
+        canvas.put_right(fan_x, row, fan_w, value, fg=theme.text if fan.rpm else theme.muted, bold=bool(fan.rpm))
+
     # =========================================================================
     # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
     # =========================================================================
     y_in_out = y_in + in_h // 2
-    y_sys_in_top = y_sys + (2 if sys_h >= 7 else 1)
+    y_sys_in_top = y_sys + (2 if meter_h >= 7 else 1)
     if direct_sys:
         canvas.put_char(x_left + left_w - 1, y_in_out, "├", fg=theme.accent, bold=True)
     _draw_stepped_pipe(
@@ -601,7 +622,7 @@ def _draw_hero_cards(
         return
 
     y_batt_out = y_batt + batt_h // 2
-    y_sys_in_bot = y_sys + sys_h - (3 if sys_h >= 7 else 2)
+    y_sys_in_bot = y_sys + meter_h - (3 if meter_h >= 7 else 2)
     if batt_out:
         canvas.put_char(x_left + left_w - 1, y_batt_out, "├", fg=theme.warn, bold=True)
     _draw_stepped_pipe(
@@ -649,9 +670,18 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
     net_c = net_power_color(net_w, theme)
     pct_num = "100" if (pct is not None and pct >= 99.95) else (f"{pct:.0f}" if pct is not None else "—")
 
+    reason = snap.charge_reason
     if snap.is_waiting_smc:
         batt_title = "BATTERY · SYNC" if s.lang == "en" else "电池 · 同步中"
         batt_border = theme.warn
+    elif reason:
+        prefix = "BATTERY · " if s.lang == "en" else "电池 · "
+        batt_title = prefix + s.charge_label(reason)
+        if batt_in and text_width(batt_title) + 4 > left_w // 2:
+            batt_title = prefix + s.charge_label(reason, compact=True)
+        if reason not in (ChargeReason.FULL, ChargeReason.PAUSED):
+            s_col = theme.warn
+        batt_border = s_col
     elif batt_in:
         batt_title = "BATTERY · CHG" if s.lang == "en" else "电池 · 充入"
         batt_border = theme.good
@@ -664,8 +694,10 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
 
     if b.estimated_minutes is not None:
         eta_tag = format_duration(b.estimated_minutes, s.hours_unit, s.minutes_unit)
-    elif snap.status == PowerStatus.FULLY_CHARGED:
-        eta_tag = "FULL" if s.lang == "en" else "已满"
+    elif reason == ChargeReason.PAUSED and snap.charger and snap.charger.not_charging_reason:
+        eta_tag = f"0x{snap.charger.not_charging_reason:X}"
+    elif reason:
+        eta_tag = ""
     else:
         eta_tag = s.status_text(snap.status)
 
@@ -673,13 +705,19 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
     inner_bw = max(10, left_w - 4)
     inner_bh = max(3, batt_h - 2)
     show_cells = bool(b.cell_voltages_mv) and inner_bw >= 43
-    batt_right = f"{b.device_name} · {eta_tag}" if (b.device_name and left_w >= 54) else eta_tag
-    if not show_cells and b.temperature_c is not None:
-        with_temp = f"{b.temperature_c:.1f}°C · {batt_right}"
-        if text_width(with_temp) <= left_w // 2 - 2:
-            batt_right = with_temp
-        elif text_width(eta_tag) + 9 <= left_w // 2 - 2:
-            batt_right = f"{b.temperature_c:.1f}°C · {eta_tag}"
+    device = b.device_name if left_w >= 54 or not eta_tag else None
+    temp = f"{b.temperature_c:.1f}°C" if not show_cells and b.temperature_c is not None else None
+    # Leave the middle column clear for the incoming charge arrow. Drop the
+    # chip name before the ETA, temperature or an unfamiliar reason code.
+    budget = min(left_w // 2, left_w - text_width(batt_title) - 9)
+    if batt_in:
+        budget = min(budget, left_w - left_w // 2 - 5)
+    batt_right = ""
+    for parts in ((temp, device, eta_tag), (temp, eta_tag), (eta_tag,), (temp,)):
+        candidate = " · ".join(part for part in parts if part)
+        if candidate and text_width(candidate) <= budget:
+            batt_right = candidate
+            break
 
     canvas.draw_box(
         x_left,

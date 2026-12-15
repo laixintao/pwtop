@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .telemetry import PowerStatus
+from .telemetry import ChargeReason, PowerStatus
 
 
 def detect_default_lang() -> str:
@@ -52,6 +52,16 @@ class Strings:
             PowerStatus.UNKNOWN: self._t("未知状态", "Unknown"),
         }
         return mapping[status]
+
+    def charge_label(self, reason: ChargeReason, compact: bool = False) -> str:
+        return {
+            ChargeReason.FULL: self._t("已充满", "FULL"),
+            ChargeReason.PAUSED: self._t("暂停充电", "PAUSED" if compact else "CHARGING PAUSED"),
+            ChargeReason.THERMAL: self._t("温控限充", "THERMAL" if compact else "THERMAL LIMIT"),
+            ChargeReason.SLOW: self._t("慢速充电", "SLOW" if compact else "SLOW CHARGING"),
+            ChargeReason.DEFICIT: self._t("供电不足", "DEFICIT" if compact else "POWER DEFICIT"),
+            ChargeReason.INCAPABLE: self._t("电源无法充电", "NO CHARGE" if compact else "AC CANNOT CHARGE"),
+        }[reason]
 
     # Panels
     @property

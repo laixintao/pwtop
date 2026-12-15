@@ -84,11 +84,32 @@ wattmeter estimated from the other side of the direct power connection. If neith
 power reading is available, the meters show dashes and TOP CONSUMERS shows
 relative energy impact from macOS `top`. No watts are inferred from process scores.
 
+### Fan speeds
+
+On Macs with readable fan sensors, SYSTEM shows each fan's actual RPM. A bar
+shows speed relative to that fan's maximum when available. A stopped fan reads
+`0 RPM`. Missing sensors are hidden. Use `pwtop --plain` for all fans and any
+reported minimum, maximum and target speeds. pwtop only reads the fan controller.
+
 ### MacBook sensor readings
 
 On MacBooks, pwtop uses macOS IOReport energy counters when available. If the CPU counter is missing or stops updating, `CPU ~` marks an estimate from CPU energy charged to processes visible to the current user. This may undercount system activity and short-lived processes. The `~W` values in Top Consumers use relative energy impact from `top`. CPU and GPU power are already part of system load.
 
 Battery details come from AppleSmartBattery and read-only AppleSMC sensors. The dashboard adapts to terminal width. Use `pwtop --plain` to see all available cell voltages and the CPU data source. Devices with unavailable sensors omit those readings.
+
+When plugged in, the BATTERY title explains the charging state.
+
+| Label | Meaning |
+| --- | --- |
+| FULL | macOS reports a full battery. |
+| CHARGING PAUSED | External power is connected and the battery is idle. An 80% reading alone cannot identify the cause. |
+| AC CANNOT CHARGE | macOS reports that the connected source cannot charge the battery. |
+| POWER DEFICIT | Measured load exceeds input while the battery supplies power. |
+| SLOW CHARGING | The battery is charging and macOS reports a slow charging reason. |
+| THERMAL LIMIT | The thermal limit counter increased between two connected samples. A single snapshot can only show the counter in `--plain`. |
+
+The report also includes nonzero `NotChargingReason` and `SlowChargingReason`
+codes. pwtop leaves undocumented bits in their raw form.
 
 ### Keyboard Shortcuts
 
@@ -154,6 +175,7 @@ make patch   # or make minor / make major
 └── tests/
     ├── test_pwtop.py
     ├── test_components.py
+    ├── test_fans_charging.py
     └── test_mac_matrix.py
 ```
 
