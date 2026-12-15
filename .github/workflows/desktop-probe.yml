@@ -1,0 +1,43 @@
+name: Desktop power probe
+
+on:
+  push:
+    branches: [feat/mac-mini-power]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect macOS power sources
+        run: |
+          sysctl hw.model machdep.cpu.brand_string hw.logicalcpu
+          sysctl kern.hv_vmm_present || true
+          pmset -g batt
+          for device in AppleSMC AppleSmartBattery AppleSmartBatteryManager AppleACPIACAdapter; do
+            printf '%s: ' "$device"
+            ioreg -r -c "$device" -d 1 | head -1
+          done
+          PYTHONPATH=src python3 - <<'PY'
+          import os
+          import subprocess
+          import time
+          from pwtop.smc import read_power_sensors
+          from pwtop.telemetry import SystemTelemetryProvider
+
+          raw = subprocess.check_output(["ioreg", "-a", "-r", "-c", "AppleSmartBattery"])
+          print("AppleSmartBattery bytes:", len(raw))
+          snap = SystemTelemetryProvider().read_snapshot()
+          print("Status:", snap.status, "PowerTelemetryData:", snap.telemetry)
+          print("Load averages:", os.getloadavg())
+          for _ in range(3):
+              print("AppleSMC DC input and system sensors:", read_power_sensors())
+              time.sleep(1)
+          PY
