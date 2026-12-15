@@ -12,7 +12,8 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Optional
 
-from .smc import read_power_sensors
+from .components import ComponentPower, ComponentSampler
+from .smc import read_battery_sensors, read_power_sensors, valid_cells
 
 
 class PowerStatus(str, Enum):
@@ -183,6 +184,14 @@ class BatteryMetrics:
     raw_current_capacity_mah: Optional[int] = None
     raw_max_capacity_mah: Optional[int] = None
     design_capacity_mah: Optional[int] = None
+    temperature_c: Optional[float] = None
+    cell_voltages_mv: tuple[int, ...] = ()
+
+    @property
+    def cell_spread_mv(self) -> Optional[int]:
+        if len(self.cell_voltages_mv) < 2:
+            return None
+        return max(self.cell_voltages_mv) - min(self.cell_voltages_mv)
 
     @property
     def voltage_v(self) -> Optional[float]:
@@ -208,6 +217,7 @@ class PowerSnapshot:
     battery: Optional[BatteryMetrics]
     charger: Optional[ChargerMetrics]
     telemetry: Optional[PowerTelemetry]
+    components: ComponentPower = ComponentPower()
 
     @property
     def is_external_connected(self) -> bool:
@@ -452,6 +462,15 @@ def parse_battery_dict(
         if raw_cur_cap is None and capacity is not None:
             raw_cur_cap = int(capacity)
 
+    # Some Macs expose these in AppleSmartBattery. Prefer those values when available.
+    temp = _opt_float(battery_dict.get("Temperature"))
+    raw_cells = bdata.get("CellVoltage", battery_dict.get("CellVoltage"))
+    cells: tuple[int, ...] = ()
+    if isinstance(raw_cells, list) and all(type(v) is int for v in raw_cells):
+        while raw_cells and raw_cells[-1] == 0:
+            raw_cells = raw_cells[:-1]
+        cells = valid_cells(tuple(raw_cells), voltage)
+
     battery = BatteryMetrics(
         is_installed=True,
         external_connected=connected if isinstance(connected, bool) else None,
@@ -469,6 +488,8 @@ def parse_battery_dict(
         raw_current_capacity_mah=raw_cur_cap,
         raw_max_capacity_mah=raw_max_cap,
         design_capacity_mah=design_cap,
+        temperature_c=temp / 100 if temp and -3000 < temp < 10000 else None,
+        cell_voltages_mv=cells,
     )
 
     charger: Optional[ChargerMetrics] = None
@@ -608,6 +629,17 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
     lines.append(f"Battery level: {quantity(b.level_percent, '%')}")
     lines.append(f"Net battery power (+ charging, - discharging): {quantity(b.net_power_w, 'W')}")
     lines.append(f"Battery voltage / current: {quantity(b.voltage_mv, 'V', 1000)} / {quantity(b.current_ma, 'A', 1000)}")
+    if b.temperature_c is not None:
+        lines.append(f"Battery temperature: {b.temperature_c:.1f} °C")
+    if b.cell_spread_mv is not None:
+        cells = " / ".join(f"{v / 1000:.3f} V" for v in b.cell_voltages_mv)
+        lines.append(f"Cell voltages: {cells} (spread {b.cell_spread_mv} mV)")
+    power = snapshot.components
+    if power.cpu_w is not None:
+        source = "visible processes, estimate" if power.cpu_from_processes else "IOReport"
+        lines.append(f"CPU power ({source}): {power.cpu_w:.2f} W")
+    if power.gpu_w is not None:
+        lines.append(f"GPU power (IOReport): {power.gpu_w:.2f} W")
     lines.append(f"Battery device: {b.device_name or 'Not available'}")
     lines.append(f"Cycle count: {b.cycle_count if b.cycle_count is not None else 'Not available'}")
 
@@ -654,6 +686,7 @@ class SystemTelemetryProvider:
     def __init__(self) -> None:
         self.mac_model = self._read_sysctl("hw.model") or "Mac"
         self.chip_name = self._read_sysctl("machdep.cpu.brand_string")
+        self._components: Optional[ComponentSampler] = None
 
     @staticmethod
     def _read_sysctl(key: str) -> Optional[str]:
@@ -678,11 +711,23 @@ class SystemTelemetryProvider:
             timeout=10,
         )
         snap = parse_ioreg_plist(res.stdout, mac_model=self.mac_model, chip_name=self.chip_name)
-        if snap.status != PowerStatus.NO_BATTERY:
-            return snap
+        if snap.status == PowerStatus.NO_BATTERY:
+            telemetry = (snap.telemetry or PowerTelemetry()).with_desktop_sensors(read_power_sensors())
+            return replace(snap, telemetry=telemetry)
 
-        telemetry = (snap.telemetry or PowerTelemetry()).with_desktop_sensors(read_power_sensors())
-        return replace(snap, telemetry=telemetry)
+        battery = snap.battery
+        if battery is None:
+            return snap
+        if battery.temperature_c is None or not battery.cell_voltages_mv:
+            temp, cells = read_battery_sensors(battery.voltage_mv)
+            battery = replace(
+                battery,
+                temperature_c=battery.temperature_c if battery.temperature_c is not None else temp,
+                cell_voltages_mv=battery.cell_voltages_mv or cells,
+            )
+        if self._components is None:
+            self._components = ComponentSampler()
+        return replace(snap, battery=battery, components=self._components.read())
 
 
 class DemoTelemetryProvider:
@@ -711,6 +756,10 @@ class DemoTelemetryProvider:
         w1 = math.sin(step * 0.28)
         w2 = math.cos(step * 0.19)
 
+        def demo_cells(voltage_mv: int) -> tuple[int, int, int]:
+            mid = voltage_mv // 3
+            return mid + 2, mid, voltage_mv - 2 * mid - 2
+
         if scenario == DemoScenario.FAST_CHARGING:
             input_w = 74.2 + w1 * 7.4
             load_w = 27.6 + w2 * 4.8
@@ -724,6 +773,7 @@ class DemoTelemetryProvider:
                 mac_model="Mac16,7",
                 chip_name="Apple M4 Pro",
                 status=PowerStatus.CHARGING,
+                components=ComponentPower(9.8 + w2 * 3.4, 3.6 + w1),
                 battery=BatteryMetrics(
                     is_installed=True,
                     external_connected=True,
@@ -739,6 +789,8 @@ class DemoTelemetryProvider:
                     estimated_minutes=38,
                     is_estimate_to_full=True,
                     raw_current_capacity_mah=5622,
+                    temperature_c=34.1 + w1,
+                    cell_voltages_mv=demo_cells(voltage_mv),
                     raw_max_capacity_mah=7397,
                     design_capacity_mah=8579,
                 ),
@@ -777,6 +829,7 @@ class DemoTelemetryProvider:
                 mac_model="Mac16,7",
                 chip_name="Apple M4 Pro",
                 status=PowerStatus.ON_BATTERY,
+                components=ComponentPower(4.7 + w1 * 2.1, 1.3 + w2),
                 battery=BatteryMetrics(
                     is_installed=True,
                     external_connected=False,
@@ -792,6 +845,8 @@ class DemoTelemetryProvider:
                     estimated_minutes=312,
                     is_estimate_to_full=False,
                     raw_current_capacity_mah=4734,
+                    temperature_c=29.5 + w2,
+                    cell_voltages_mv=demo_cells(voltage_mv),
                     raw_max_capacity_mah=7397,
                     design_capacity_mah=8579,
                 ),
@@ -813,6 +868,7 @@ class DemoTelemetryProvider:
                 mac_model="Mac16,7",
                 chip_name="Apple M4 Pro",
                 status=PowerStatus.FULLY_CHARGED,
+                components=ComponentPower(6.2 + w1 * 1.4, 2.1 + w2, cpu_from_processes=True),
                 battery=BatteryMetrics(
                     is_installed=True,
                     external_connected=True,
@@ -828,6 +884,8 @@ class DemoTelemetryProvider:
                     estimated_minutes=None,
                     is_estimate_to_full=False,
                     raw_current_capacity_mah=7397,
+                    temperature_c=32.1 + w1,
+                    cell_voltages_mv=demo_cells(12960),
                     raw_max_capacity_mah=7397,
                     design_capacity_mah=8579,
                 ),

@@ -1,4 +1,4 @@
-"""Optional, read-only AppleSMC system power sensor for desktop Macs."""
+"""Optional, read-only AppleSMC power and battery sensors."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ import math
 import struct
 from functools import lru_cache
 from typing import Optional
+
+
+_CELL_KEYS = ("BC1V", "BC2V", "BC3V", "BC4V")
 
 
 class _SMCKeyData(ct.Structure):
@@ -45,6 +48,25 @@ def _decode_sensor(kind: bytes, data: bytes) -> Optional[float]:
     return value if math.isfinite(value) and value > 0 else None
 
 
+def _cell_mv(kind: bytes, raw: bytes) -> Optional[int]:
+    if kind == b"ui16" and len(raw) == 2:
+        # Apple Silicon reports little-endian ui16, older SMCs may use big-endian.
+        for order in ("little", "big"):
+            mv = int.from_bytes(raw, order)
+            if 2000 <= mv <= 5000:
+                return mv
+    return None
+
+
+def valid_cells(values: tuple[int, ...], pack_mv: Optional[int]) -> tuple[int, ...]:
+    """Reject partial series strings, missing sensors and implausible voltages."""
+    if len(values) < 2 or not all(2000 <= mv <= 5000 for mv in values):
+        return ()
+    if pack_mv and abs(sum(values) - pack_mv) > pack_mv * 0.05:
+        return ()
+    return values
+
+
 def _read_sensor(io: ct.CDLL, connection: ct.c_uint32, key: str) -> Optional[float]:
     request = _SMCKeyData(key=int.from_bytes(key.encode("ascii"), "big"))
 
@@ -67,12 +89,15 @@ def _read_sensor(io: ct.CDLL, connection: ct.c_uint32, key: str) -> Optional[flo
     reply = call(5)
     if reply is None:
         return None
-    return _decode_sensor(info.type.to_bytes(4, "big"), bytes(reply.payload[:info.size]))
+    kind, raw = info.type.to_bytes(4, "big"), bytes(reply.payload[:info.size])
+    if key in _CELL_KEYS:
+        return _cell_mv(kind, raw)
+    return _decode_sensor(kind, raw)
 
 
 @lru_cache(maxsize=1)
 def _iokit() -> Optional[ct.CDLL]:
-    """Resolve the native functions once, only on a desktop live poll."""
+    """Resolve the native functions once, only on a live poll."""
     try:
         io = ct.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
         io.IOServiceMatching.argtypes = [ct.c_char_p]
@@ -91,6 +116,22 @@ def _iokit() -> Optional[ct.CDLL]:
 
 def read_power_sensors() -> dict[str, float]:
     """Read system watts and DC input sensors when available. VMs often expose none."""
+    return _read_sensors(("PSTR", "PDTR", "PD0R", "VD0R", "ID0R"))
+
+
+def read_battery_sensors(pack_mv: Optional[int]) -> tuple[Optional[float], tuple[int, ...]]:
+    """Return pack temperature and series cell voltages when the SMC provides them."""
+    values = _read_sensors(("TB0T", *_CELL_KEYS))
+    temp = values.get("TB0T")
+    cells = []
+    for key in _CELL_KEYS:
+        if key not in values:
+            break
+        cells.append(int(values[key]))
+    return temp if temp is not None and temp < 100 else None, valid_cells(tuple(cells), pack_mv)
+
+
+def _read_sensors(keys: tuple[str, ...]) -> dict[str, float]:
     io = _iokit()
     if io is None:
         return {}
@@ -111,7 +152,7 @@ def read_power_sensors() -> dict[str, float]:
 
     try:
         sensors = {}
-        for key in ("PSTR", "PDTR", "PD0R", "VD0R", "ID0R"):
+        for key in keys:
             value = _read_sensor(io, connection, key)
             if value is not None:
                 sensors[key] = value

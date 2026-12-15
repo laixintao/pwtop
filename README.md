@@ -14,10 +14,11 @@ Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powe
 - **Mac mini, Mac Studio, iMac & Mac Pro** keep the INPUT and SYSTEM wattmeters, power history and top consumers. The battery panel shows “No internal battery”.
 - **Unified 2-Tier Power Topology (Zero Duplication)**:
   - **Input · USB PD (SPR + USB PD 3.1 EPR)**: Big rounded live input wattage, adapter name & negotiated wattage limit, live `V / A` load gauges, conversion loss, and ascending USB PD profile pillars (including `28V / 140W` EPR synthesis).
-  - **Battery & Capacity Tank**: Big `%` & `±W` instrument digits, `HP` battery health bar, synchronized `Volt · Curr`, `mAh · cycles`, and a 3-pillar `CUR / MAX / DSN` capacity tank.
+  - **System power** shows CPU and GPU watts below the whole-Mac reading when the counters are available. The component values are averages over the sampling interval.
+  - **Battery & Capacity Tank** shows charge, net power, health, current, voltage, cycles and capacity. Supported batteries also show pack temperature, individual series cell voltages and the difference between the highest and lowest cell voltages (`ΔV`).
   - **Animated Power Circuit**: Live directional `CHG ▼`, `IN ━━●━▶`, and `PWR ━━●━▶` circuit pipes linking `INPUT` & `BATTERY` into `SYSTEM` load.
 - **Stacked Power Coverage Chart (`POWER BALANCE`)**: `2×4` Unicode Braille chart strictly above `0W` showing the `Sys Load` curve (`━ Sys`) with non-overlapping supply coverage (`■ AC`, `■ +Batt`, `■ -Batt`).
-- **Live Top Power Consumers (`TOP CONSUMERS`)**: Graphical horizontal bar chart aggregating Display/GPU (`WindowServer`), Chrome/Zoom/VS Code helpers, and USB-C PowerOut (press `v` to toggle with `BATTERY FLOW`).
+- **Live Top Power Consumers (`TOP CONSUMERS`)**: Graphical horizontal bar chart aggregating `WindowServer`, Chrome/Zoom/VS Code helpers, and USB-C PowerOut (press `v` to toggle with `BATTERY FLOW`).
 - **Native Transparency & Bilingual UI**: Transparent terminal background across 4 themes (`vivid`, `light`, `mono`, `ansi`), English default with live `EN / 中文` toggle (`l`), one-key plain-text report copy (`c` via `pbcopy`), and zero third-party runtime dependencies.
 
 ## Installation
@@ -83,6 +84,12 @@ wattmeter estimated from the other side of the direct power connection. If neith
 power reading is available, the meters show dashes and TOP CONSUMERS shows
 relative energy impact from macOS `top`. No watts are inferred from process scores.
 
+### MacBook sensor readings
+
+On MacBooks, pwtop uses macOS IOReport energy counters when available. If the CPU counter is missing or stops updating, `CPU ~` marks an estimate from CPU energy charged to processes visible to the current user. This may undercount system activity and short-lived processes. The `~W` values in Top Consumers use relative energy impact from `top`. CPU and GPU power are already part of system load.
+
+Battery details come from AppleSmartBattery and read-only AppleSMC sensors. The dashboard adapts to terminal width. Use `pwtop --plain` to see all available cell voltages and the CPU data source. Devices with unavailable sensors omit those readings.
+
 ### Keyboard Shortcuts
 
 | Key | Action |
@@ -137,6 +144,7 @@ make patch   # or make minor / make major
 │       ├── __main__.py
 │       ├── py.typed
 │       ├── telemetry.py
+│       ├── components.py
 │       ├── smc.py
 │       ├── canvas.py
 │       ├── widgets.py
@@ -145,6 +153,7 @@ make patch   # or make minor / make major
 │       └── app.py
 └── tests/
     ├── test_pwtop.py
+    ├── test_components.py
     └── test_mac_matrix.py
 ```
 

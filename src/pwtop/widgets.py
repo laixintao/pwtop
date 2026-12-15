@@ -6,8 +6,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .canvas import BrailleCanvas, Canvas, big_value_width, text_width, truncate_text
+from .components import ComponentPower
 from .i18n import Strings
 from .telemetry import (
+    BatteryMetrics,
     PowerConsumer,
     PowerSnapshot,
     PowerStatus,
@@ -250,6 +252,55 @@ def _draw_stepped_pipe(
         lbl_y = (y_to - 1) if y_from < y_to else (y_to + 1)
         if seg2_w >= text_width(label) + 1:
             canvas.put_centered(mid_x + 1, lbl_y, seg2_w, label, fg=color, bold=True)
+
+
+def _draw_components(canvas: Canvas, x: int, y: int, w: int, power: ComponentPower, theme: Theme) -> None:
+    readings = []
+    if power.cpu_w is not None:
+        readings.append(("CPU", "~" if power.cpu_from_processes else "", power.cpu_w, theme.accent))
+    if power.gpu_w is not None:
+        readings.append(("GPU", "", power.gpu_w, theme.load))
+
+    for sep, compact in (("  ·  ", False), (" · ", False), (" ", False), (" ", True)):
+        parts = []
+        for label, prefix, v, color in readings:
+            gap = "" if compact and prefix else " "
+            value = f"{v:.0f}" if compact and v >= 10 else f"{v:.1f}"
+            parts.append((label + gap, f"{prefix}{value}W", color))
+        width = sum(len(label + value) for label, value, _ in parts) + len(sep) * (len(parts) - 1)
+        if width <= w - 2 or (compact and width <= w):
+            break
+    else:
+        return
+    cx = x + (w - width) // 2
+    for idx, (label, value, color) in enumerate(parts):
+        if idx:
+            cx += canvas.put_text(cx, y, sep, fg=theme.muted)
+        cx += canvas.put_text(cx, y, label, fg=theme.muted)
+        cx += canvas.put_text(cx, y, value, fg=color, bold=True)
+
+
+def _draw_cells(
+    canvas: Canvas, x: int, y: int, w: int, h: int, battery: BatteryMetrics, theme: Theme, lang: str,
+) -> None:
+    rows = []
+    cells = battery.cell_voltages_mv
+    if battery.temperature_c is not None:
+        rows.append(("Pack" if lang == "en" else "电池", f"{battery.temperature_c:.1f}°C", theme.accent))
+    if len(rows) + len(cells) <= h:
+        for index, mv in enumerate(cells, 1):
+            label = f"Cell {index}" if lang == "en" else f"电芯 {index}"
+            rows.append((label if w >= 14 else f"C{index}", f"{mv/1000:.3f}V", theme.text))
+    else:
+        rows.append(("Min" if lang == "en" else "最低", f"{min(cells)/1000:.3f}V", theme.text))
+        rows.append(("Max" if lang == "en" else "最高", f"{max(cells)/1000:.3f}V", theme.text))
+    if len(rows) < h and battery.cell_spread_mv is not None:
+        rows.append(("ΔV" if lang == "en" else "压差", f"{battery.cell_spread_mv}mV", theme.accent))
+    for idx in range(h):
+        canvas.put_char(x - 2, y + idx, "│", fg=theme.border, dim=True)
+    for row, (label, value, color) in enumerate(rows, y):
+        canvas.put_text(x, row, label, fg=theme.muted)
+        canvas.put_right(x, row, w, value, fg=color, bold=True)
 
 
 def _draw_hero_cards(
@@ -519,9 +570,11 @@ def _draw_hero_cards(
 
     if sys_h >= 7:
         canvas.draw_hbar_gradient(x_sys + 2, y_sys + 4, sys_w - 4, sys_frac, start_fg=theme.load_dim, end_fg=theme.load, track_fg=theme.track)
-        canvas.put_centered(x_sys + 2, y_sys + 5, sys_w - 4, sys_sub, fg=theme.muted)
+    sub_y = y_sys + sys_h - 2
+    if not snap.is_waiting_smc and (snap.components.cpu_w is not None or snap.components.gpu_w is not None):
+        _draw_components(canvas, x_sys + 1, sub_y, sys_w - 2, snap.components, theme)
     else:
-        canvas.put_centered(x_sys + 2, y_sys + 4, sys_w - 4, sys_sub, fg=theme.muted)
+        canvas.put_centered(x_sys + 2, sub_y, sys_w - 4, sys_sub, fg=theme.muted)
 
     # =========================================================================
     # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
@@ -616,7 +669,17 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
     else:
         eta_tag = s.status_text(snap.status)
 
+    inner_bx = x_left + 2
+    inner_bw = max(10, left_w - 4)
+    inner_bh = max(3, batt_h - 2)
+    show_cells = bool(b.cell_voltages_mv) and inner_bw >= 43
     batt_right = f"{b.device_name} · {eta_tag}" if (b.device_name and left_w >= 54) else eta_tag
+    if not show_cells and b.temperature_c is not None:
+        with_temp = f"{b.temperature_c:.1f}°C · {batt_right}"
+        if text_width(with_temp) <= left_w // 2 - 2:
+            batt_right = with_temp
+        elif text_width(eta_tag) + 9 <= left_w // 2 - 2:
+            batt_right = f"{b.temperature_c:.1f}°C · {eta_tag}"
 
     canvas.draw_box(
         x_left,
@@ -633,16 +696,17 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
     if batt_in:
         canvas.put_char(vx, y_batt, "▼", fg=theme.good, bold=True)
 
-    inner_bx = x_left + 2
-    inner_bw = max(10, left_w - 4)
-    inner_bh = max(3, batt_h - 2)
+    if show_cells:
+        cell_w = 14 if inner_bw >= 67 else 12
+        _draw_cells(canvas, inner_bx + inner_bw - cell_w, y_batt + 1, cell_w, inner_bh, b, theme, s.lang)
+        inner_bw -= cell_w + 3
 
     has_cap = bool(b.design_capacity_mah and b.raw_max_capacity_mah and b.raw_current_capacity_mah)
-    show_cap = has_cap and inner_bw >= 62 and inner_bh >= 4
+    show_cap = has_cap and inner_bw >= (47 if show_cells else 62) and inner_bh >= 4
     if show_cap:
         cap_w = max(18, min(22, int(inner_bw * 0.30)))
         cap_div_x = inner_bx + inner_bw - cap_w - 2
-        main_w = max(36, cap_div_x - 1 - inner_bx)
+        main_w = cap_div_x - 1 - inner_bx
         cap_x = cap_div_x + 2
     else:
         main_w = inner_bw
@@ -801,7 +865,9 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
             c_top, c_bot = lerp_color(theme.load, theme.accent, 0.35), theme.load_dim
 
         canvas.put_text(inner_x, ry, "■ ", fg=c_top)
-        canvas.put_text(inner_x + 2, ry, truncate_text(cons.name, name_w), fg=theme.text if idx < 3 else theme.muted, bold=(idx == 0))
+        # WindowServer's relative impact is distinct from the GPU counter in SYSTEM.
+        name = "WindowServer" if cons.name == "Display / GPU" and snap and snap.components.gpu_w is not None else cons.name
+        canvas.put_text(inner_x + 2, ry, truncate_text(name, name_w), fg=theme.text if idx < 3 else theme.muted, bold=(idx == 0))
 
         bar_x = inner_x + 2 + name_w + 1
         canvas.draw_hbar_gradient(bar_x, ry, bar_w, weight / top_weight, start_fg=c_bot, end_fg=c_top, track_fg=theme.track)
