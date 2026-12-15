@@ -13,7 +13,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from .components import ComponentPower, ComponentSampler
-from .smc import read_battery_sensors, read_power_sensors, valid_cells
+from .smc import FanSpeed, read_battery_sensors, read_fans, read_power_sensors, valid_cells
 
 
 class PowerStatus(str, Enum):
@@ -23,6 +23,15 @@ class PowerStatus(str, Enum):
     ON_BATTERY = "on_battery"
     NO_BATTERY = "no_battery"
     UNKNOWN = "unknown"
+
+
+class ChargeReason(str, Enum):
+    FULL = "Fully charged"
+    THERMAL = "Thermal limit observed during the last interval"
+    SLOW = "Slow charging reported by macOS"
+    DEFICIT = "System load exceeds external input, battery supplying the difference"
+    INCAPABLE = "External source cannot charge the battery"
+    PAUSED = "Charging paused"
 
 
 class DemoScenario(str, Enum):
@@ -66,6 +75,11 @@ class ChargerMetrics:
     negotiated_current_ma: Optional[int] = None
     active_profile_index: Optional[int] = None
     usb_pd_profiles: tuple[USBPDProfile, ...] = field(default_factory=tuple)
+    charge_capable: Optional[bool] = None
+    not_charging_reason: Optional[int] = None
+    slow_charging_reason: Optional[int] = None
+    thermal_limit_time: Optional[int] = None
+    thermal_limit_observed: bool = False
 
     @property
     def display_name(self) -> Optional[str]:
@@ -218,6 +232,28 @@ class PowerSnapshot:
     charger: Optional[ChargerMetrics]
     telemetry: Optional[PowerTelemetry]
     components: ComponentPower = ComponentPower()
+    fans: tuple[FanSpeed, ...] = ()
+
+    @property
+    def charge_reason(self) -> Optional[ChargeReason]:
+        b, c, t = self.battery, self.charger, self.telemetry
+        if not b or not b.external_connected or not c:
+            return None
+        if self.status == PowerStatus.FULLY_CHARGED:
+            return ChargeReason.FULL
+        # Require a measured shortfall as well as discharge. A battery may also
+        # discharge intentionally while plugged in, e.g. during charge management.
+        net = b.net_power_w or 0
+        if net < -0.1 and t and t.system_power_in_mw and t.system_load_mw:
+            if 0 < t.system_power_in_mw < t.system_load_mw - 100:
+                return ChargeReason.DEFICIT
+        if not b.is_charging and c.charge_capable is False:
+            return ChargeReason.INCAPABLE
+        if c.thermal_limit_observed:
+            return ChargeReason.THERMAL
+        if b.is_charging or net > 0.1:
+            return ChargeReason.SLOW if c.slow_charging_reason else None
+        return ChargeReason.PAUSED if net >= -0.1 else None
 
     @property
     def is_external_connected(self) -> bool:
@@ -332,6 +368,13 @@ def _opt_float(value: Any) -> Optional[float]:
     return None
 
 
+def _charger_counter(value: Any) -> Optional[int]:
+    # Reason codes are opaque bit fields. Exclude missing/all-ones sentinels.
+    if type(value) is int and 0 <= value < 2**64 - 1 and value != 2**32 - 1:
+        return value
+    return None
+
+
 def _parse_telemetry(battery_dict: dict[str, Any]) -> Optional[PowerTelemetry]:
     raw_power_out = battery_dict.get("PowerOutDetails")
     usb_out_mw: Optional[int] = None
@@ -381,7 +424,9 @@ def parse_battery_dict(
         )
 
     connected = battery_dict.get("ExternalConnected")
-    charging = bool(battery_dict.get("IsCharging"))
+    charger_data = battery_dict.get("ChargerData")
+    charger_data = charger_data if isinstance(charger_data, dict) else {}
+    charging = battery_dict.get("IsCharging", charger_data.get("IsCharging")) == 1
     fully_charged = bool(battery_dict.get("FullyCharged"))
 
     # Check ExternalConnected == False BEFORE FullyCharged: macOS keeps FullyCharged=True
@@ -551,6 +596,7 @@ def parse_battery_dict(
                 )
                 profiles.sort(key=lambda p: (p.max_voltage_mv or 0, p.max_current_ma or 0))
 
+        capable = battery_dict.get("ExternalChargeCapable")
         charger = ChargerMetrics(
             name=_clean_str(adapter.get("Name")),
             description=_clean_str(adapter.get("Description")),
@@ -561,6 +607,10 @@ def parse_battery_dict(
             negotiated_current_ma=neg_c_ma,
             active_profile_index=active_idx,
             usb_pd_profiles=tuple(profiles),
+            charge_capable=bool(capable) if capable in (0, 1) else None,
+            not_charging_reason=_charger_counter(charger_data.get("NotChargingReason")),
+            slow_charging_reason=_charger_counter(charger_data.get("SlowChargingReason")),
+            thermal_limit_time=_charger_counter(charger_data.get("TimeChargingThermallyLimited")),
         )
 
     return PowerSnapshot(
@@ -594,6 +644,12 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
     lines: list[str] = []
     lines.append(f"Sample time: {snapshot.sample_time.astimezone().isoformat(timespec='seconds')}")
     lines.append(f"Mac model: {snapshot.mac_model}")
+    for fan in snapshot.fans:
+        details = [f"{label} {value}" for label, value in (
+            ("min", fan.minimum), ("max", fan.maximum), ("target", fan.target)
+        ) if value is not None]
+        suffix = f" ({', '.join(details)})" if details else ""
+        lines.append(f"Fan {fan.number}: {fan.rpm} RPM{suffix}")
 
     if not snapshot.battery or not snapshot.battery.is_installed:
         if snapshot.chip_name:
@@ -655,6 +711,16 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
         lines.append(f"Charger device: {c.display_name or 'Not available'}")
         lines.append(f"Charger manufacturer: {c.manufacturer or 'Not available'}")
         lines.append(f"Charger model: {c.model or 'Not available'}")
+        reason = snapshot.charge_reason
+        if reason and reason != ChargeReason.FULL:
+            lines.append(f"Charging detail: {reason.value}")
+        if c.charge_capable is not None:
+            lines.append(f"External source can charge: {'Yes' if c.charge_capable else 'No'}")
+        for key, code in (("NotChargingReason", c.not_charging_reason), ("SlowChargingReason", c.slow_charging_reason)):
+            if code:
+                lines.append(f"{key} (raw): {code} (0x{code:X})")
+        if c.thermal_limit_time is not None:
+            lines.append(f"TimeChargingThermallyLimited (counter): {c.thermal_limit_time}")
         lines.append(f"Reported charger power limit (not live): {quantity(c.reported_watts, 'W')}")
         lines.append(
             f"Negotiated voltage / current limit: "
@@ -687,6 +753,7 @@ class SystemTelemetryProvider:
         self.mac_model = self._read_sysctl("hw.model") or "Mac"
         self.chip_name = self._read_sysctl("machdep.cpu.brand_string")
         self._components: Optional[ComponentSampler] = None
+        self._thermal_time: Optional[int] = None
 
     @staticmethod
     def _read_sysctl(key: str) -> Optional[str]:
@@ -711,6 +778,12 @@ class SystemTelemetryProvider:
             timeout=10,
         )
         snap = parse_ioreg_plist(res.stdout, mac_model=self.mac_model, chip_name=self.chip_name)
+        # A nonzero cumulative counter alone does not indicate a current limit.
+        previous = self._thermal_time
+        self._thermal_time = snap.charger.thermal_limit_time if snap.charger else None
+        if snap.charger and previous is not None and self._thermal_time is not None and self._thermal_time > previous:
+            snap = replace(snap, charger=replace(snap.charger, thermal_limit_observed=True))
+        snap = replace(snap, fans=read_fans())
         if snap.status == PowerStatus.NO_BATTERY:
             telemetry = (snap.telemetry or PowerTelemetry()).with_desktop_sensors(read_power_sensors())
             return replace(snap, telemetry=telemetry)
@@ -755,6 +828,10 @@ class DemoTelemetryProvider:
         now = timestamp or datetime.datetime.now().astimezone()
         w1 = math.sin(step * 0.28)
         w2 = math.cos(step * 0.19)
+        fans = (
+            FanSpeed(1, round(1810 + 370 * w2), 1350, 5777, 1800),
+            FanSpeed(2, round(1970 + 390 * w1), 1350, 5777, 1950),
+        )
 
         def demo_cells(voltage_mv: int) -> tuple[int, int, int]:
             mid = voltage_mv // 3
@@ -773,6 +850,7 @@ class DemoTelemetryProvider:
                 mac_model="Mac16,7",
                 chip_name="Apple M4 Pro",
                 status=PowerStatus.CHARGING,
+                fans=fans,
                 components=ComponentPower(9.8 + w2 * 3.4, 3.6 + w1),
                 battery=BatteryMetrics(
                     is_installed=True,
@@ -829,6 +907,7 @@ class DemoTelemetryProvider:
                 mac_model="Mac16,7",
                 chip_name="Apple M4 Pro",
                 status=PowerStatus.ON_BATTERY,
+                fans=fans,
                 components=ComponentPower(4.7 + w1 * 2.1, 1.3 + w2),
                 battery=BatteryMetrics(
                     is_installed=True,
@@ -868,6 +947,7 @@ class DemoTelemetryProvider:
                 mac_model="Mac16,7",
                 chip_name="Apple M4 Pro",
                 status=PowerStatus.FULLY_CHARGED,
+                fans=fans,
                 components=ComponentPower(6.2 + w1 * 1.4, 2.1 + w2, cpu_from_processes=True),
                 battery=BatteryMetrics(
                     is_installed=True,
@@ -923,6 +1003,7 @@ class DemoTelemetryProvider:
             battery=None,
             charger=None,
             telemetry=PowerTelemetry().with_desktop_sensors(sensors),
+            fans=(FanSpeed(1, round(1650 + 180 * w1), 1000, 5000, 1650),),
         )
 
     @classmethod

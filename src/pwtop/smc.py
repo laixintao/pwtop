@@ -1,15 +1,26 @@
-"""Optional, read-only AppleSMC power and battery sensors."""
+"""Optional, read-only AppleSMC power, battery and fan sensors."""
 
 from __future__ import annotations
 
 import ctypes as ct
 import math
 import struct
+from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Optional
+from typing import Iterator, Optional
 
 
 _CELL_KEYS = ("BC1V", "BC2V", "BC3V", "BC4V")
+
+
+@dataclass(frozen=True)
+class FanSpeed:
+    number: int
+    rpm: int
+    minimum: Optional[int] = None
+    maximum: Optional[int] = None
+    target: Optional[int] = None
 
 
 class _SMCKeyData(ct.Structure):
@@ -29,7 +40,7 @@ class _SMCKeyData(ct.Structure):
     ]
 
 
-def _decode_sensor(kind: bytes, data: bytes) -> Optional[float]:
+def _decode_sensor(kind: bytes, data: bytes, *, allow_zero: bool = False) -> Optional[float]:
     if kind == b"flt " and len(data) == 4:
         value = struct.unpack("<f", data)[0]
     elif kind[:2] in (b"sp", b"fp") and len(data) == 2:
@@ -45,7 +56,7 @@ def _decode_sensor(kind: bytes, data: bytes) -> Optional[float]:
         value = int.from_bytes(data, "big", signed=signed) / (1 << fraction_bits)
     else:
         return None
-    return value if math.isfinite(value) and value > 0 else None
+    return value if math.isfinite(value) and (value > 0 or (allow_zero and value == 0)) else None
 
 
 def _cell_mv(kind: bytes, raw: bytes) -> Optional[int]:
@@ -83,16 +94,21 @@ def _read_sensor(io: ct.CDLL, connection: ct.c_uint32, key: str) -> Optional[flo
 
     # Selector 2 accepts SMC commands. Read key info (9) before reading bytes (5).
     info = call(9)
-    if info is None or info.size not in (2, 4):
+    sizes = (1,) if key == "FNum" else (2, 4)
+    if info is None or info.size not in sizes:
         return None
     request.size = info.size
     reply = call(5)
     if reply is None:
         return None
     kind, raw = info.type.to_bytes(4, "big"), bytes(reply.payload[:info.size])
+    if key == "FNum":
+        return raw[0] if kind == b"ui8 " else None
     if key in _CELL_KEYS:
         return _cell_mv(kind, raw)
-    return _decode_sensor(kind, raw)
+    if key.startswith("F") and raw == b"\xff\xff":
+        return None
+    return _decode_sensor(kind, raw, allow_zero=key.startswith("F") and key.endswith(("Ac", "Mn", "Tg")))
 
 
 @lru_cache(maxsize=1)
@@ -131,31 +147,63 @@ def read_battery_sensors(pack_mv: Optional[int]) -> tuple[Optional[float], tuple
     return temp if temp is not None and temp < 100 else None, valid_cells(tuple(cells), pack_mv)
 
 
-def _read_sensors(keys: tuple[str, ...]) -> dict[str, float]:
+@contextmanager
+def _connection() -> Iterator[Optional[tuple[ct.CDLL, ct.c_uint32]]]:
     io = _iokit()
     if io is None:
-        return {}
+        yield None
+        return
     try:
         task = ct.c_uint32.in_dll(ct.CDLL(None), "mach_task_self_")
     except (OSError, ValueError):
-        return {}
+        yield None
+        return
 
     service = io.IOServiceGetMatchingService(0, io.IOServiceMatching(b"AppleSMC"))
     if not service:
-        return {}
+        yield None
+        return
     connection = ct.c_uint32()
     try:
-        if io.IOServiceOpen(service, task, 0, ct.byref(connection)):
-            return {}
+        result = io.IOServiceOpen(service, task, 0, ct.byref(connection))
     finally:
         io.IOObjectRelease(service)
-
+    if result:
+        yield None
+        return
     try:
+        yield io, connection
+    finally:
+        io.IOServiceClose(connection)
+
+
+def _read_sensors(keys: tuple[str, ...]) -> dict[str, float]:
+    with _connection() as smc:
+        if smc is None:
+            return {}
         sensors = {}
         for key in keys:
-            value = _read_sensor(io, connection, key)
+            value = _read_sensor(*smc, key)
             if value is not None:
                 sensors[key] = value
         return sensors
-    finally:
-        io.IOServiceClose(connection)
+
+
+def read_fans() -> tuple[FanSpeed, ...]:
+    """Read actual RPM and optional limits, preserving the SMC fan indices."""
+    with _connection() as smc:
+        if smc is None:
+            return ()
+        count = _read_sensor(*smc, "FNum")
+        # Older controllers can expose tachometers without a fan count.
+        slots = int(count) if count is not None and 0 <= count <= 10 else 2
+        def rpm(index: int, suffix: str) -> Optional[int]:
+            value = _read_sensor(*smc, f"F{index}{suffix}")
+            return round(value) if value is not None and 0 <= value < 65535 else None
+
+        fans = []
+        for index in range(slots):
+            actual = rpm(index, "Ac")
+            if actual is not None:
+                fans.append(FanSpeed(index + 1, actual, rpm(index, "Mn"), rpm(index, "Mx"), rpm(index, "Tg")))
+        return tuple(fans)
