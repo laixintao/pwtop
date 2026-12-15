@@ -79,17 +79,17 @@ pwtop --plain
 ## Development & Publishing to PyPI
 
 ```bash
-# Sync virtual environment & lockfile
-uv sync
+# Sync virtual environment & dev tools (including bump-my-version)
+make sync
 
 # Run unit tests
-uv run python -m unittest discover -s tests -v
+make test
 
-# Build source distribution (.tar.gz) and wheel (.whl)
-rm -rf dist && uv build
+# Preview a patch bump without modifying files
+make dry-run
 
-# Publish to PyPI (set UV_PUBLISH_TOKEN or pass --token)
-uv publish
+# One-command release: test -> bump version (commit + tag) -> build -> uv publish -> git push
+UV_PUBLISH_TOKEN=pypi-xxxx make patch   # or make minor / make major
 ```
 
 ## Project Layout
