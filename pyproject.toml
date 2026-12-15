@@ -1,0 +1,56 @@
+[project]
+name = "pwtop"
+version = "1.0.0"
+description = "Zero-dependency TrueColor macOS battery, USB PD charger & power topology TUI monitor"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "laixintao", email = "laixintaoo@gmail.com" },
+]
+requires-python = ">=3.9"
+keywords = [
+    "pwtop",
+    "macos",
+    "macbook",
+    "battery",
+    "charger",
+    "usb-pd",
+    "usb-pd-epr",
+    "ioreg",
+    "power",
+    "monitor",
+    "tui",
+    "terminal",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: System :: Hardware",
+    "Topic :: System :: Monitoring",
+    "Topic :: Utilities",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/laixintao/pwtop"
+Repository = "https://github.com/laixintao/pwtop"
+Issues = "https://github.com/laixintao/pwtop/issues"
+
+[project.scripts]
+pwtop = "pwtop:main"
+
+[build-system]
+requires = ["uv_build>=0.13.0,<0.14.0"]
+build-backend = "uv_build"

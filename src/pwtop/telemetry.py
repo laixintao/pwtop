@@ -1,0 +1,942 @@
+"""macOS power/charger telemetry collector and parser (Python 3 stdlib only)."""
+
+from __future__ import annotations
+
+import datetime
+import math
+import plistlib
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Optional
+
+
+class PowerStatus(str, Enum):
+    CHARGING = "charging"
+    FULLY_CHARGED = "fully_charged"
+    EXTERNAL_NOT_CHARGING = "external_not_charging"
+    ON_BATTERY = "on_battery"
+    NO_BATTERY = "no_battery"
+    UNKNOWN = "unknown"
+
+
+class DemoScenario(str, Enum):
+    FAST_CHARGING = "charging"
+    ON_BATTERY = "battery"
+    FULLY_CHARGED = "full"
+    NO_BATTERY = "no_battery"
+
+
+@dataclass(frozen=True)
+class USBPDProfile:
+    index: int
+    max_voltage_mv: Optional[int]
+    max_current_ma: Optional[int]
+    is_active: bool = False
+
+    @property
+    def max_voltage_v(self) -> Optional[float]:
+        return None if self.max_voltage_mv is None else self.max_voltage_mv / 1000.0
+
+    @property
+    def max_current_a(self) -> Optional[float]:
+        return None if self.max_current_ma is None else self.max_current_ma / 1000.0
+
+    @property
+    def max_watts(self) -> Optional[float]:
+        if self.max_voltage_v is None or self.max_current_a is None:
+            return None
+        return self.max_voltage_v * self.max_current_a
+
+
+@dataclass(frozen=True)
+class ChargerMetrics:
+    name: Optional[str] = None
+    description: Optional[str] = None
+    manufacturer: Optional[str] = None
+    model: Optional[str] = None
+    reported_watts: Optional[float] = None
+    negotiated_voltage_mv: Optional[int] = None
+    negotiated_current_ma: Optional[int] = None
+    active_profile_index: Optional[int] = None
+    usb_pd_profiles: tuple[USBPDProfile, ...] = field(default_factory=tuple)
+
+    @property
+    def display_name(self) -> Optional[str]:
+        for candidate in (self.name, self.description):
+            if candidate and candidate.strip():
+                return candidate.strip()
+        return None
+
+    @property
+    def negotiated_voltage_v(self) -> Optional[float]:
+        return None if self.negotiated_voltage_mv is None else self.negotiated_voltage_mv / 1000.0
+
+    @property
+    def negotiated_current_a(self) -> Optional[float]:
+        return None if self.negotiated_current_ma is None else self.negotiated_current_ma / 1000.0
+
+
+@dataclass(frozen=True)
+class PowerConsumer:
+    name: str
+    energy_impact: float
+    cpu_percent: float = 0.0
+    kind: str = "app"  # "display" | "hardware" | "app"
+    exact_watts: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class PowerTelemetry:
+    system_power_in_mw: Optional[int] = None
+    system_voltage_in_mv: Optional[int] = None
+    system_current_in_ma: Optional[int] = None
+    system_load_mw: Optional[int] = None
+    battery_power_mw: Optional[int] = None
+    adapter_efficiency_loss_mw: Optional[int] = None
+    usb_power_out_mw: Optional[int] = None
+
+    @property
+    def system_power_in_w(self) -> Optional[float]:
+        return None if self.system_power_in_mw is None else self.system_power_in_mw / 1000.0
+
+    @property
+    def system_voltage_in_v(self) -> Optional[float]:
+        return None if self.system_voltage_in_mv is None else self.system_voltage_in_mv / 1000.0
+
+    @property
+    def system_current_in_a(self) -> Optional[float]:
+        return None if self.system_current_in_ma is None else self.system_current_in_ma / 1000.0
+
+    @property
+    def system_load_w(self) -> Optional[float]:
+        return None if self.system_load_mw is None else self.system_load_mw / 1000.0
+
+    @property
+    def battery_power_w(self) -> Optional[float]:
+        return None if self.battery_power_mw is None else self.battery_power_mw / 1000.0
+
+    @property
+    def adapter_efficiency_loss_w(self) -> Optional[float]:
+        return None if self.adapter_efficiency_loss_mw is None else self.adapter_efficiency_loss_mw / 1000.0
+
+    @property
+    def usb_power_out_w(self) -> Optional[float]:
+        return None if self.usb_power_out_mw is None else self.usb_power_out_mw / 1000.0
+
+
+@dataclass(frozen=True)
+class BatteryMetrics:
+    is_installed: bool
+    external_connected: Optional[bool]
+    is_charging: bool
+    fully_charged: bool
+    level_percent: Optional[float]
+    voltage_mv: Optional[int]
+    current_ma: Optional[int]
+    net_power_w: Optional[float]
+    device_name: Optional[str]
+    cycle_count: Optional[int]
+    design_cycle_count: Optional[int]
+    estimated_minutes: Optional[int]
+    is_estimate_to_full: bool
+    raw_current_capacity_mah: Optional[int] = None
+    raw_max_capacity_mah: Optional[int] = None
+    design_capacity_mah: Optional[int] = None
+
+    @property
+    def voltage_v(self) -> Optional[float]:
+        return None if self.voltage_mv is None else self.voltage_mv / 1000.0
+
+    @property
+    def current_a(self) -> Optional[float]:
+        return None if self.current_ma is None else self.current_ma / 1000.0
+
+    @property
+    def health_percent(self) -> Optional[float]:
+        if self.raw_max_capacity_mah is None or not self.design_capacity_mah:
+            return None
+        return max(0.0, min(120.0, self.raw_max_capacity_mah * 100.0 / self.design_capacity_mah))
+
+
+@dataclass(frozen=True)
+class PowerSnapshot:
+    sample_time: datetime.datetime
+    mac_model: str
+    chip_name: Optional[str]
+    status: PowerStatus
+    battery: Optional[BatteryMetrics]
+    charger: Optional[ChargerMetrics]
+    telemetry: Optional[PowerTelemetry]
+
+    @property
+    def is_external_connected(self) -> bool:
+        return bool(self.battery and self.battery.external_connected is True)
+
+    @property
+    def effective_system_load_w(self) -> Optional[float]:
+        if self.telemetry and self.telemetry.system_load_w is not None and self.telemetry.system_load_w > 0:
+            return self.telemetry.system_load_w
+        if not self.is_external_connected:
+            if self.battery and self.battery.net_power_w is not None and self.battery.net_power_w < -0.05:
+                return abs(self.battery.net_power_w)
+            # On battery with all power sensors at 0/unavailable = macOS post-unplug reset window
+            return None
+        if self.telemetry and self.telemetry.system_power_in_w is not None and self.battery and self.battery.net_power_w is not None:
+            return max(0.0, self.telemetry.system_power_in_w - self.battery.net_power_w)
+        return self.telemetry.system_load_w if self.telemetry else None
+
+    @property
+    def is_waiting_smc(self) -> bool:
+        return (
+            self.status == PowerStatus.ON_BATTERY
+            and self.effective_system_load_w is None
+            and (self.battery is None or self.battery.net_power_w is None)
+        )
+
+
+@dataclass(frozen=True)
+class TelemetrySample:
+    timestamp: datetime.datetime
+    input_power_w: float
+    system_load_w: float
+    net_battery_power_w: float
+    battery_percent: Optional[float]
+
+
+def signed(value: Any) -> Optional[int]:
+    """IORegistry may expose negative battery current as an unsigned integer."""
+    if value is None or isinstance(value, bool):
+        return None
+    ival = int(value)
+    if ival >= 2**63:
+        return ival - 2**64
+    if 2**31 <= ival < 2**32:
+        return ival - 2**32
+    return ival
+
+
+def quantity(
+    value: Optional[float],
+    unit: str,
+    divisor: float = 1.0,
+    unavailable: str = "Not available",
+    show_plus: bool = False,
+) -> str:
+    if value is None or not math.isfinite(value):
+        return unavailable
+    scaled = value / divisor
+    if show_plus and scaled > 0:
+        return f"+{scaled:.2f} {unit}"
+    return f"{scaled:.2f} {unit}"
+
+
+def format_duration(minutes: int, hours_unit: str = "h", minutes_unit: str = "min") -> str:
+    h, m = divmod(minutes, 60)
+    if h == 0:
+        return f"{m} {minutes_unit}"
+    return f"{h} {hours_unit} {m} {minutes_unit}"
+
+
+def _clean_str(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
+def _opt_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    return None
+
+
+def _opt_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def parse_battery_dict(
+    battery_dict: Optional[dict[str, Any]],
+    mac_model: str,
+    chip_name: Optional[str] = None,
+    sample_time: Optional[datetime.datetime] = None,
+) -> PowerSnapshot:
+    now = sample_time or datetime.datetime.now().astimezone()
+    if not battery_dict or battery_dict.get("BatteryInstalled") is False:
+        return PowerSnapshot(
+            sample_time=now,
+            mac_model=mac_model,
+            chip_name=chip_name,
+            status=PowerStatus.NO_BATTERY,
+            battery=None,
+            charger=None,
+            telemetry=None,
+        )
+
+    connected = battery_dict.get("ExternalConnected")
+    charging = bool(battery_dict.get("IsCharging"))
+    fully_charged = bool(battery_dict.get("FullyCharged"))
+
+    # Check ExternalConnected == False BEFORE FullyCharged: macOS keeps FullyCharged=True
+    # for ~30s after unplugging at 100%, even though the Mac is already running on battery.
+    if connected is False:
+        status = PowerStatus.ON_BATTERY
+    elif charging:
+        status = PowerStatus.CHARGING
+    elif fully_charged:
+        status = PowerStatus.FULLY_CHARGED
+    elif connected is True:
+        status = PowerStatus.EXTERNAL_NOT_CHARGING
+    else:
+        status = PowerStatus.UNKNOWN
+
+    capacity = _opt_float(battery_dict.get("CurrentCapacity"))
+    maximum = _opt_float(battery_dict.get("MaxCapacity"))
+    percent = (capacity * 100.0 / maximum) if (capacity is not None and maximum) else None
+
+    raw_power_out = battery_dict.get("PowerOutDetails")
+    usb_out_mw: Optional[int] = None
+    if isinstance(raw_power_out, list):
+        total_out = 0
+        for port in raw_power_out:
+            if isinstance(port, dict):
+                pw = _opt_int(port.get("Watts")) or _opt_int(port.get("FilteredPower"))
+                if pw and pw > 0:
+                    total_out += pw
+        if total_out > 0:
+            usb_out_mw = total_out
+
+    raw_telemetry = battery_dict.get("PowerTelemetryData")
+    telemetry: Optional[PowerTelemetry] = None
+    if isinstance(raw_telemetry, dict) or usb_out_mw is not None:
+        raw_t = raw_telemetry if isinstance(raw_telemetry, dict) else {}
+        telemetry = PowerTelemetry(
+            system_power_in_mw=_opt_int(raw_t.get("SystemPowerIn")),
+            system_voltage_in_mv=_opt_int(raw_t.get("SystemVoltageIn")),
+            system_current_in_ma=_opt_int(raw_t.get("SystemCurrentIn")),
+            system_load_mw=_opt_int(raw_t.get("SystemLoad")),
+            battery_power_mw=signed(raw_t.get("BatteryPower")),
+            adapter_efficiency_loss_mw=_opt_int(raw_t.get("AdapterEfficiencyLoss")),
+            usb_power_out_mw=usb_out_mw,
+        )
+
+    bdata = battery_dict.get("BatteryData")
+    bdata = bdata if isinstance(bdata, dict) else {}
+    bdata_power_mw = signed(bdata.get("BatteryPower"))
+    bdata_power_w = (bdata_power_mw / 1000.0) if bdata_power_mw is not None else None
+
+    voltage = _opt_int(battery_dict.get("Voltage"))
+    current = signed(battery_dict.get("InstantAmperage", battery_dict.get("Amperage")))
+    gauge_power_w = (voltage * current / 1_000_000.0) if (voltage is not None and current is not None) else None
+
+    # Prefer synchronous SMC PowerTelemetryData.BatteryPower (sampled on the exact same tick as
+    # SystemPowerIn & SystemLoad, eliminating 20-30s SBS gas-gauge lag and power-balance drift!).
+    # Fall back to BatteryData.BatteryPower, then Voltage * InstantAmperage.
+    used_smc_power = False
+    if telemetry is not None and telemetry.battery_power_w is not None:
+        net_power: Optional[float] = telemetry.battery_power_w
+        used_smc_power = True
+    elif bdata_power_w is not None:
+        net_power = bdata_power_w
+        used_smc_power = True
+    else:
+        net_power = gauge_power_w
+
+    # Physical invariant: when ExternalConnected is False, the battery CANNOT be charging (> 0W)
+    # and a running Mac cannot consume 0.0W. Right after unplugging, macOS resets PowerTelemetryData
+    # to 0 (or leaves stale positive +W) until the next ~60s SMC UpdateTime tick.
+    if connected is False and (net_power is None or net_power > -0.05):
+        if telemetry and telemetry.system_load_w and telemetry.system_load_w > 0.1:
+            net_power = -telemetry.system_load_w
+            used_smc_power = True
+        elif bdata_power_w is not None and bdata_power_w < -0.1:
+            net_power = bdata_power_w
+            used_smc_power = True
+        elif gauge_power_w is not None and gauge_power_w < -0.1:
+            net_power = gauge_power_w
+            used_smc_power = False
+        else:
+            # All sensors are 0 or stale positive: mark as waiting for SMC instead of showing fake 0.0W
+            net_power = None
+            current = None
+            used_smc_power = False
+
+    # Keep battery current consistent with synchronous SMC BatteryPower so Volt * Curr matches live W
+    # (bq40z651 InstantAmperage only refreshes every ~15-30s over I2C).
+    if used_smc_power and net_power is not None and voltage and voltage > 0:
+        current = int(round(net_power * 1_000_000.0 / voltage))
+
+    raw_minutes = _opt_int(battery_dict.get("AvgTimeToFull" if charging else "AvgTimeToEmpty"))
+    if (charging or connected is False) and raw_minutes is not None and 0 < raw_minutes < 65535:
+        estimated_minutes = raw_minutes
+    else:
+        estimated_minutes = None
+
+    raw_cur_cap = _opt_int(battery_dict.get("AppleRawCurrentCapacity")) or _opt_int(bdata.get("AppleRawCurrentCapacity"))
+    raw_max_cap = _opt_int(battery_dict.get("AppleRawMaxCapacity")) or _opt_int(bdata.get("AppleRawMaxCapacity"))
+    design_cap = _opt_int(battery_dict.get("DesignCapacity")) or _opt_int(bdata.get("DesignCapacity"))
+
+    battery = BatteryMetrics(
+        is_installed=True,
+        external_connected=connected if isinstance(connected, bool) else None,
+        is_charging=charging,
+        fully_charged=fully_charged,
+        level_percent=percent,
+        voltage_mv=voltage,
+        current_ma=current,
+        net_power_w=net_power,
+        device_name=_clean_str(battery_dict.get("DeviceName")),
+        cycle_count=_opt_int(battery_dict.get("CycleCount")),
+        design_cycle_count=_opt_int(battery_dict.get("DesignCycleCount9C")),
+        estimated_minutes=estimated_minutes,
+        is_estimate_to_full=charging,
+        raw_current_capacity_mah=raw_cur_cap,
+        raw_max_capacity_mah=raw_max_cap,
+        design_capacity_mah=design_cap,
+    )
+
+    charger: Optional[ChargerMetrics] = None
+    if connected is True:
+        adapter = battery_dict.get("AdapterDetails")
+        if not isinstance(adapter, dict) or not adapter:
+            raw_adapters = battery_dict.get("AppleRawAdapterDetails")
+            index = battery_dict.get("BestAdapterIndex", 0)
+            if isinstance(raw_adapters, list) and isinstance(index, int) and 0 <= index < len(raw_adapters):
+                candidate = raw_adapters[index]
+                adapter = candidate if isinstance(candidate, dict) else {}
+            else:
+                adapter = {}
+
+        active_idx = _opt_int(adapter.get("UsbHvcHvcIndex"))
+        neg_v_mv = _opt_int(adapter.get("AdapterVoltage"))
+        neg_c_ma = _opt_int(adapter.get("Current"))
+        raw_profiles = adapter.get("UsbHvcMenu")
+        profiles: list[USBPDProfile] = []
+        if isinstance(raw_profiles, list):
+            for offset, item in enumerate(raw_profiles):
+                if not isinstance(item, dict):
+                    continue
+                idx = _opt_int(item.get("Index"))
+                if idx is None:
+                    idx = offset
+                profiles.append(
+                    USBPDProfile(
+                        index=idx,
+                        max_voltage_mv=_opt_int(item.get("MaxVoltage")),
+                        max_current_ma=_opt_int(item.get("MaxCurrent")),
+                        is_active=(active_idx is not None and active_idx == idx),
+                    )
+                )
+
+        # USB PD 3.1 EPR (e.g. 28V x 5A = 140W, UsbHvcHvcIndex >= 7): macOS UsbHvcMenu only lists
+        # legacy SPR profiles (5V/9V/15V/20V) and omits the active EPR PDO! Reconcile with the
+        # negotiated AdapterVoltage/Current so the live EPR profile is displayed and highlighted.
+        if neg_v_mv and neg_v_mv > 0 and neg_c_ma and neg_c_ma > 0 and not any(p.is_active for p in profiles):
+            matched = False
+            for i, prof in enumerate(profiles):
+                if prof.max_voltage_mv is not None and abs(prof.max_voltage_mv - neg_v_mv) <= 500:
+                    profiles[i] = USBPDProfile(
+                        index=prof.index,
+                        max_voltage_mv=prof.max_voltage_mv,
+                        max_current_ma=prof.max_current_ma,
+                        is_active=True,
+                    )
+                    matched = True
+                    break
+            if not matched:
+                profiles.append(
+                    USBPDProfile(
+                        index=active_idx if active_idx is not None else len(profiles),
+                        max_voltage_mv=neg_v_mv,
+                        max_current_ma=neg_c_ma,
+                        is_active=True,
+                    )
+                )
+                profiles.sort(key=lambda p: (p.max_voltage_mv or 0, p.max_current_ma or 0))
+
+        charger = ChargerMetrics(
+            name=_clean_str(adapter.get("Name")),
+            description=_clean_str(adapter.get("Description")),
+            manufacturer=_clean_str(adapter.get("Manufacturer")),
+            model=_clean_str(adapter.get("Model")),
+            reported_watts=_opt_float(adapter.get("Watts")),
+            negotiated_voltage_mv=neg_v_mv,
+            negotiated_current_ma=neg_c_ma,
+            active_profile_index=active_idx,
+            usb_pd_profiles=tuple(profiles),
+        )
+
+    return PowerSnapshot(
+        sample_time=now,
+        mac_model=mac_model,
+        chip_name=chip_name,
+        status=status,
+        battery=battery,
+        charger=charger,
+        telemetry=telemetry,
+    )
+
+
+def parse_ioreg_plist(
+    raw_bytes: bytes,
+    mac_model: str,
+    chip_name: Optional[str] = None,
+    sample_time: Optional[datetime.datetime] = None,
+) -> PowerSnapshot:
+    batteries = plistlib.loads(raw_bytes)
+    first = batteries[0] if isinstance(batteries, list) and batteries else (batteries if isinstance(batteries, dict) else None)
+    return parse_battery_dict(first, mac_model=mac_model, chip_name=chip_name, sample_time=sample_time)
+
+
+def render_plain_text_report(snapshot: PowerSnapshot) -> str:
+    """Renders a detailed plain-text macOS power & charger report."""
+    lines: list[str] = []
+    lines.append(f"Sample time: {snapshot.sample_time.astimezone().isoformat(timespec='seconds')}")
+    lines.append(f"Mac model: {snapshot.mac_model}")
+
+    if not snapshot.battery or not snapshot.battery.is_installed:
+        lines.append("Battery: No internal battery detected; charging information is unavailable")
+        return "\n".join(lines)
+
+    status_map = {
+        PowerStatus.CHARGING: "Charging",
+        PowerStatus.FULLY_CHARGED: "Fully charged",
+        PowerStatus.EXTERNAL_NOT_CHARGING: "External power connected, not charging",
+        PowerStatus.ON_BATTERY: "Running on battery",
+        PowerStatus.NO_BATTERY: "No internal battery",
+        PowerStatus.UNKNOWN: "Unknown",
+    }
+    b = snapshot.battery
+    lines.append(f"Status: {status_map[snapshot.status]}")
+    lines.append(f"Battery level: {quantity(b.level_percent, '%')}")
+    lines.append(f"Net battery power (+ charging, - discharging): {quantity(b.net_power_w, 'W')}")
+    lines.append(f"Battery voltage / current: {quantity(b.voltage_mv, 'V', 1000)} / {quantity(b.current_ma, 'A', 1000)}")
+    lines.append(f"Battery device: {b.device_name or 'Not available'}")
+    lines.append(f"Cycle count: {b.cycle_count if b.cycle_count is not None else 'Not available'}")
+
+    if b.estimated_minutes is not None:
+        label = "Estimated time to full" if b.is_estimate_to_full else "Estimated time remaining"
+        h, m = divmod(b.estimated_minutes, 60)
+        lines.append(f"{label}: {h} h {m} min")
+
+    if snapshot.is_external_connected:
+        c = snapshot.charger or ChargerMetrics()
+        t = snapshot.telemetry or PowerTelemetry()
+        lines.append("")
+        lines.append(f"Charger device: {c.display_name or 'Not available'}")
+        lines.append(f"Charger manufacturer: {c.manufacturer or 'Not available'}")
+        lines.append(f"Charger model: {c.model or 'Not available'}")
+        lines.append(f"Reported charger power limit (not live): {quantity(c.reported_watts, 'W')}")
+        lines.append(
+            f"Negotiated voltage / current limit: "
+            f"{quantity(c.negotiated_voltage_mv, 'V', 1000)} / {quantity(c.negotiated_current_ma, 'A', 1000)}"
+        )
+        lines.append(f"Actual input power (telemetry): {quantity(t.system_power_in_mw, 'W', 1000)}")
+        lines.append(
+            f"Input voltage / current (telemetry): "
+            f"{quantity(t.system_voltage_in_mv, 'V', 1000)} / {quantity(t.system_current_in_ma, 'A', 1000)}"
+        )
+        lines.append(f"System load power (telemetry): {quantity(t.system_load_mw, 'W', 1000)}")
+        if c.usb_pd_profiles:
+            prof_text = "; ".join(
+                f"{quantity(p.max_voltage_mv, 'V', 1000)} × {quantity(p.max_current_ma, 'A', 1000)}"
+                for p in c.usb_pd_profiles
+            )
+            lines.append(f"USB PD profiles: {prof_text}")
+
+    lines.append(
+        "\nNote: System readings may refresh at different times. "
+        "Input power includes system consumption; it is not measured at the wall outlet."
+    )
+    return "\n".join(lines)
+
+
+class SystemTelemetryProvider:
+    """Reads live telemetry via /usr/sbin/ioreg and /usr/sbin/sysctl."""
+
+    def __init__(self) -> None:
+        self.mac_model = self._read_sysctl("hw.model") or "Mac"
+        self.chip_name = self._read_sysctl("machdep.cpu.brand_string")
+
+    @staticmethod
+    def _read_sysctl(key: str) -> Optional[str]:
+        try:
+            res = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", key],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            val = res.stdout.strip()
+            return val if val else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def read_snapshot(self) -> PowerSnapshot:
+        res = subprocess.run(
+            ["/usr/sbin/ioreg", "-a", "-r", "-c", "AppleSmartBattery"],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        )
+        return parse_ioreg_plist(res.stdout, mac_model=self.mac_model, chip_name=self.chip_name)
+
+
+class DemoTelemetryProvider:
+    """Animated realistic telemetry provider for --demo mode & visual testing."""
+
+    def __init__(self, scenario: DemoScenario = DemoScenario.FAST_CHARGING, initial_step: int = 0) -> None:
+        self.scenario = scenario
+        self.step = initial_step
+
+    def set_scenario(self, scenario: DemoScenario, reset_step: int = 0) -> None:
+        self.scenario = scenario
+        self.step = reset_step
+
+    def read_snapshot(self) -> PowerSnapshot:
+        snap = self.make_snapshot(self.scenario, step=self.step)
+        self.step += 1
+        return snap
+
+    @staticmethod
+    def make_snapshot(
+        scenario: DemoScenario,
+        step: int = 0,
+        timestamp: Optional[datetime.datetime] = None,
+    ) -> PowerSnapshot:
+        now = timestamp or datetime.datetime.now().astimezone()
+        w1 = math.sin(step * 0.28)
+        w2 = math.cos(step * 0.19)
+
+        if scenario == DemoScenario.FAST_CHARGING:
+            input_w = 74.2 + w1 * 7.4
+            load_w = 27.6 + w2 * 4.8
+            net_w = max(2.0, input_w - load_w - 1.1)
+            voltage_mv = int(12620 + w1 * 40)
+            current_ma = int(net_w * 1_000_000 / voltage_mv)
+            in_v_mv = int(19840 + w1 * 35)
+            in_a_ma = int(input_w * 1_000_000 / in_v_mv)
+            return PowerSnapshot(
+                sample_time=now,
+                mac_model="Mac16,7",
+                chip_name="Apple M4 Pro",
+                status=PowerStatus.CHARGING,
+                battery=BatteryMetrics(
+                    is_installed=True,
+                    external_connected=True,
+                    is_charging=True,
+                    fully_charged=False,
+                    level_percent=min(99.0, 76.0 + step * 0.08),
+                    voltage_mv=voltage_mv,
+                    current_ma=current_ma,
+                    net_power_w=voltage_mv * current_ma / 1_000_000.0,
+                    device_name="bq40z651",
+                    cycle_count=168,
+                    design_cycle_count=1000,
+                    estimated_minutes=38,
+                    is_estimate_to_full=True,
+                    raw_current_capacity_mah=5622,
+                    raw_max_capacity_mah=7397,
+                    design_capacity_mah=8579,
+                ),
+                charger=ChargerMetrics(
+                    name="96W USB-C Power Adapter",
+                    description="pd charger",
+                    manufacturer="Apple Inc.",
+                    model="A2166",
+                    reported_watts=96.0,
+                    negotiated_voltage_mv=20000,
+                    negotiated_current_ma=4800,
+                    active_profile_index=3,
+                    usb_pd_profiles=(
+                        USBPDProfile(0, 5000, 3000, False),
+                        USBPDProfile(1, 9000, 3000, False),
+                        USBPDProfile(2, 15000, 3000, False),
+                        USBPDProfile(3, 20000, 4800, True),
+                    ),
+                ),
+                telemetry=PowerTelemetry(
+                    system_power_in_mw=int(input_w * 1000),
+                    system_voltage_in_mv=in_v_mv,
+                    system_current_in_ma=in_a_ma,
+                    system_load_mw=int(load_w * 1000),
+                    adapter_efficiency_loss_mw=1120,
+                    usb_power_out_mw=820,
+                ),
+            )
+
+        if scenario == DemoScenario.ON_BATTERY:
+            load_w = 16.5 + w1 * 3.8 + w2 * 1.4
+            voltage_mv = int(11840 - w1 * 30)
+            current_ma = -int(load_w * 1_000_000 / voltage_mv)
+            return PowerSnapshot(
+                sample_time=now,
+                mac_model="Mac16,7",
+                chip_name="Apple M4 Pro",
+                status=PowerStatus.ON_BATTERY,
+                battery=BatteryMetrics(
+                    is_installed=True,
+                    external_connected=False,
+                    is_charging=False,
+                    fully_charged=False,
+                    level_percent=64.0,
+                    voltage_mv=voltage_mv,
+                    current_ma=current_ma,
+                    net_power_w=voltage_mv * current_ma / 1_000_000.0,
+                    device_name="bq40z651",
+                    cycle_count=168,
+                    design_cycle_count=1000,
+                    estimated_minutes=312,
+                    is_estimate_to_full=False,
+                    raw_current_capacity_mah=4734,
+                    raw_max_capacity_mah=7397,
+                    design_capacity_mah=8579,
+                ),
+                charger=None,
+                telemetry=PowerTelemetry(
+                    system_power_in_mw=0,
+                    system_voltage_in_mv=0,
+                    system_current_in_ma=0,
+                    system_load_mw=int(load_w * 1000),
+                    adapter_efficiency_loss_mw=None,
+                ),
+            )
+
+        if scenario == DemoScenario.FULLY_CHARGED:
+            load_w = 22.4 + w1 * 2.2
+            in_w = load_w + 0.6
+            return PowerSnapshot(
+                sample_time=now,
+                mac_model="Mac16,7",
+                chip_name="Apple M4 Pro",
+                status=PowerStatus.FULLY_CHARGED,
+                battery=BatteryMetrics(
+                    is_installed=True,
+                    external_connected=True,
+                    is_charging=False,
+                    fully_charged=True,
+                    level_percent=100.0,
+                    voltage_mv=12960,
+                    current_ma=0,
+                    net_power_w=0.0,
+                    device_name="bq40z651",
+                    cycle_count=168,
+                    design_cycle_count=1000,
+                    estimated_minutes=None,
+                    is_estimate_to_full=False,
+                    raw_current_capacity_mah=7397,
+                    raw_max_capacity_mah=7397,
+                    design_capacity_mah=8579,
+                ),
+                charger=ChargerMetrics(
+                    reported_watts=90.0,
+                    negotiated_voltage_mv=20000,
+                    negotiated_current_ma=4500,
+                    active_profile_index=3,
+                    usb_pd_profiles=(
+                        USBPDProfile(0, 5000, 3000, False),
+                        USBPDProfile(1, 9000, 3000, False),
+                        USBPDProfile(2, 15000, 3000, False),
+                        USBPDProfile(3, 20000, 4500, True),
+                    ),
+                ),
+                telemetry=PowerTelemetry(
+                    system_power_in_mw=int(in_w * 1000),
+                    system_voltage_in_mv=19910,
+                    system_current_in_ma=int(in_w / 19.91 * 1000),
+                    system_load_mw=int(load_w * 1000),
+                    adapter_efficiency_loss_mw=600,
+                ),
+            )
+
+        return PowerSnapshot(
+            sample_time=now,
+            mac_model="Mac14,13",
+            chip_name="Apple M2 Max",
+            status=PowerStatus.NO_BATTERY,
+            battery=None,
+            charger=None,
+            telemetry=None,
+        )
+
+    @classmethod
+    def make_demo_history(
+        cls,
+        scenario: DemoScenario,
+        count: int = 60,
+        interval_sec: float = 2.0,
+    ) -> list[TelemetrySample]:
+        now = datetime.datetime.now().astimezone()
+        samples: list[TelemetrySample] = []
+        for idx in range(count):
+            ts = now - datetime.timedelta(seconds=(count - idx) * interval_sec)
+            snap = cls.make_snapshot(scenario, step=idx, timestamp=ts)
+            samples.append(
+                TelemetrySample(
+                    timestamp=ts,
+                    input_power_w=(snap.telemetry.system_power_in_w or 0.0) if snap.telemetry else 0.0,
+                    system_load_w=snap.effective_system_load_w or 0.0,
+                    net_battery_power_w=(snap.battery.net_power_w or 0.0) if snap.battery else 0.0,
+                    battery_percent=snap.battery.level_percent if snap.battery else None,
+                )
+            )
+        return samples
+
+    @staticmethod
+    def make_demo_consumers(step: int = 0) -> list[PowerConsumer]:
+        w = math.sin(step * 0.25)
+        return [
+            PowerConsumer("Display / GPU", 34.2 + w * 4.5, 31.8, kind="display"),
+            PowerConsumer("Google Chrome", 28.6 - w * 3.8, 27.4, kind="app"),
+            PowerConsumer("VS Code", 14.8 + w * 2.2, 14.1, kind="app"),
+            PowerConsumer("Zoom", 8.4 + w * 1.1, 8.1, kind="app"),
+            PowerConsumer("Ghostty", 5.2, 5.0, kind="app"),
+            PowerConsumer("WhatsApp", 3.9, 3.8, kind="app"),
+            PowerConsumer("Finder", 2.4, 2.3, kind="app"),
+        ]
+
+
+# Friendly grouping rules for common macOS multi-process apps & system subsystems
+_APP_ALIAS_PREFIXES: tuple[tuple[str, str, str], ...] = (
+    ("WindowServer", "Display / GPU", "display"),
+    ("Google Chrome", "Google Chrome", "app"),
+    ("com.apple.WebKit", "Safari", "app"),
+    ("Safari", "Safari", "app"),
+    ("Code Helper", "VS Code", "app"),
+    ("Cursor Helper", "Cursor", "app"),
+    ("ZoomCefHelper", "Zoom", "app"),
+    ("zoom.us", "Zoom", "app"),
+    ("Slack Helper", "Slack", "app"),
+    ("Discord Helper", "Discord", "app"),
+    ("Arc Helper", "Arc", "app"),
+    ("Brave Browser", "Brave", "app"),
+    ("Microsoft Edge", "Edge", "app"),
+    ("Firefox", "Firefox", "app"),
+    ("plugin-container", "Firefox", "app"),
+    ("Notion Helper", "Notion", "app"),
+    ("Figma Helper", "Figma", "app"),
+    ("Spotify Helper", "Spotify", "app"),
+    ("WeChat", "WeChat", "app"),
+    ("coreaudiod", "Audio (coreaudiod)", "hardware"),
+    ("bluetoothd", "Bluetooth", "hardware"),
+    ("airportd", "Wi-Fi", "hardware"),
+)
+
+
+def normalize_consumer_name(raw_cmd: str) -> tuple[str, str]:
+    cmd = raw_cmd.strip()
+    for prefix, display_name, kind in _APP_ALIAS_PREFIXES:
+        if cmd.startswith(prefix):
+            return display_name, kind
+    # Strip Electron/Chromium helper suffixes (including truncated ` Helper (` from 16-char `top`)
+    for marker in (" Helper", " CefHelper", " He"):
+        pos = cmd.find(marker)
+        if pos > 1:
+            cmd = cmd[:pos].strip()
+            break
+    if cmd.endswith("("):
+        cmd = cmd[:-1].strip()
+    return cmd, "app"
+
+
+def parse_macos_top_power(stdout: str, limit: int = 12) -> list[PowerConsumer]:
+    """Parses the final sample block from `top -l 2 -s 1 -n 35 -o power -stats pid,command,cpu,power`."""
+    lines = stdout.splitlines()
+    last_header_idx = -1
+    for idx, line in enumerate(lines):
+        if line.startswith("PID") and "COMMAND" in line and "POWER" in line:
+            last_header_idx = idx
+    if last_header_idx == -1:
+        return []
+
+    aggregated: dict[str, list[Any]] = {}
+    for line in lines[last_header_idx + 1 :]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.rsplit(None, 2)
+        if len(parts) != 3:
+            continue
+        left, cpu_str, power_str = parts
+        pid_cmd = left.split(None, 1)
+        if len(pid_cmd) != 2:
+            continue
+        _pid, raw_cmd = pid_cmd
+        raw_cmd = raw_cmd.strip()
+        if raw_cmd == "top":
+            continue
+        try:
+            cpu_val = float(cpu_str)
+            power_val = float(power_str)
+        except ValueError:
+            continue
+        if power_val <= 0.05 and cpu_val <= 0.2:
+            continue
+
+        name, kind = normalize_consumer_name(raw_cmd)
+        if name in aggregated:
+            aggregated[name][0] += power_val
+            aggregated[name][1] += cpu_val
+        else:
+            aggregated[name] = [power_val, cpu_val, kind]
+
+    result = [
+        PowerConsumer(name=name, energy_impact=vals[0], cpu_percent=vals[1], kind=vals[2])
+        for name, vals in aggregated.items()
+    ]
+    result.sort(key=lambda item: (item.energy_impact, item.cpu_percent), reverse=True)
+    return result[:limit]
+
+
+class TopConsumersMonitor:
+    """Non-blocking background sampler for macOS top power consumers (zero sudo required)."""
+
+    def __init__(self, refresh_sec: float = 3.0) -> None:
+        self.refresh_sec = max(2.0, refresh_sec)
+        self._lock = threading.Lock()
+        self._consumers: list[PowerConsumer] = []
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run_loop, name="top-consumers", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def latest(self) -> list[PowerConsumer]:
+        with self._lock:
+            return list(self._consumers)
+
+    def sample_once(self) -> list[PowerConsumer]:
+        try:
+            res = subprocess.run(
+                ["/usr/bin/top", "-l", "2", "-s", "1", "-n", "35", "-o", "power", "-stats", "pid,command,cpu,power"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            parsed = parse_macos_top_power(res.stdout)
+            with self._lock:
+                self._consumers = parsed
+            return parsed
+        except (OSError, subprocess.SubprocessError):
+            return self.latest()
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self.sample_once()
+            self._stop_event.wait(self.refresh_sec)

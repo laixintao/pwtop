@@ -1,0 +1,415 @@
+"""Comprehensive unit tests for pwtop."""
+
+from __future__ import annotations
+
+import plistlib
+import unittest
+
+from pwtop.app import PwtopApp
+from pwtop.canvas import BrailleCanvas, Canvas, text_width, truncate_text
+from pwtop.i18n import Strings
+from pwtop.telemetry import (
+    DemoScenario,
+    DemoTelemetryProvider,
+    PowerStatus,
+    normalize_consumer_name,
+    parse_battery_dict,
+    parse_ioreg_plist,
+    parse_macos_top_power,
+    render_plain_text_report,
+    signed,
+)
+from pwtop.themes import THEMES
+from pwtop.widgets import DashboardState, render_dashboard
+
+
+class TestTelemetryParsing(unittest.TestCase):
+    def test_signed_normalization(self) -> None:
+        self.assertIsNone(signed(None))
+        self.assertIsNone(signed(True))
+        self.assertEqual(signed(0), 0)
+        self.assertEqual(signed(612), 612)
+        self.assertEqual(signed(-1500), -1500)
+        # Unsigned 64-bit negative current
+        self.assertEqual(signed(2**64 - 1500), -1500)
+        # Unsigned 32-bit negative current
+        self.assertEqual(signed(2**32 - 1500), -1500)
+        # Exact 2**31 boundary
+        self.assertEqual(signed(2**31), -(2**31))
+
+    def test_parse_real_charging_plist(self) -> None:
+        payload = [
+            {
+                "BatteryInstalled": True,
+                "ExternalConnected": True,
+                "IsCharging": True,
+                "FullyCharged": False,
+                "CurrentCapacity": 78,
+                "MaxCapacity": 100,
+                "Voltage": 12804,
+                "InstantAmperage": 612,
+                "DeviceName": "bq40z651",
+                "CycleCount": 168,
+                "DesignCycleCount9C": 1000,
+                "AvgTimeToFull": 75,
+                "AvgTimeToEmpty": 65535,
+                "BatteryData": {
+                    "AppleRawCurrentCapacity": 5800,
+                    "AppleRawMaxCapacity": 7397,
+                    "DesignCapacity": 8579,
+                },
+                "AdapterDetails": {
+                    "Name": "96W USB-C Power Adapter",
+                    "Manufacturer": "Apple Inc.",
+                    "Model": "A2166",
+                    "Watts": 96,
+                    "AdapterVoltage": 20000,
+                    "Current": 4800,
+                    "UsbHvcHvcIndex": 1,
+                    "UsbHvcMenu": [
+                        {"Index": 0, "MaxVoltage": 5000, "MaxCurrent": 3000},
+                        {"Index": 1, "MaxVoltage": 20000, "MaxCurrent": 4800},
+                    ],
+                },
+                "PowerTelemetryData": {
+                    "SystemPowerIn": 33654,
+                    "SystemVoltageIn": 19677,
+                    "SystemCurrentIn": 1710,
+                    "SystemLoad": 25818,
+                    "AdapterEfficiencyLoss": 873,
+                },
+            }
+        ]
+        raw = plistlib.dumps(payload)
+        snap = parse_ioreg_plist(raw, mac_model="Mac16,7", chip_name="Apple M4 Pro")
+
+        self.assertEqual(snap.status, PowerStatus.CHARGING)
+        self.assertIsNotNone(snap.battery)
+        assert snap.battery is not None
+        self.assertAlmostEqual(snap.battery.level_percent or 0.0, 78.0, places=3)
+        self.assertAlmostEqual(snap.battery.net_power_w or 0.0, 12.804 * 0.612, places=4)
+        self.assertEqual(snap.battery.estimated_minutes, 75)
+        self.assertTrue(snap.battery.is_estimate_to_full)
+        self.assertAlmostEqual(snap.battery.health_percent or 0.0, 7397 * 100 / 8579, places=2)
+
+        assert snap.charger is not None
+        self.assertEqual(snap.charger.display_name, "96W USB-C Power Adapter")
+        self.assertEqual(len(snap.charger.usb_pd_profiles), 2)
+        self.assertFalse(snap.charger.usb_pd_profiles[0].is_active)
+        self.assertTrue(snap.charger.usb_pd_profiles[1].is_active)
+
+        assert snap.telemetry is not None
+        self.assertAlmostEqual(snap.telemetry.system_power_in_w or 0.0, 33.654, places=3)
+        self.assertAlmostEqual(snap.telemetry.system_load_w or 0.0, 25.818, places=3)
+
+    def test_discharging_unsigned_64bit_current(self) -> None:
+        snap = parse_battery_dict(
+            {
+                "BatteryInstalled": True,
+                "ExternalConnected": False,
+                "IsCharging": False,
+                "FullyCharged": False,
+                "CurrentCapacity": 55,
+                "MaxCapacity": 100,
+                "Voltage": 11500,
+                "InstantAmperage": 2**64 - 1500,
+                "AvgTimeToEmpty": 210,
+                "AvgTimeToFull": 65535,
+            },
+            mac_model="Mac16,7",
+        )
+        self.assertEqual(snap.status, PowerStatus.ON_BATTERY)
+        assert snap.battery is not None
+        self.assertEqual(snap.battery.current_ma, -1500)
+        self.assertAlmostEqual(snap.battery.net_power_w or 0.0, -17.25, places=3)
+        self.assertEqual(snap.battery.estimated_minutes, 210)
+        self.assertFalse(snap.battery.is_estimate_to_full)
+        self.assertIsNone(snap.charger)
+        self.assertAlmostEqual(snap.effective_system_load_w or 0.0, 17.25, places=3)
+
+    def test_adapter_fallback(self) -> None:
+        snap = parse_battery_dict(
+            {
+                "BatteryInstalled": True,
+                "ExternalConnected": True,
+                "IsCharging": False,
+                "FullyCharged": False,
+                "CurrentCapacity": 80,
+                "MaxCapacity": 100,
+                "BestAdapterIndex": 1,
+                "AppleRawAdapterDetails": [
+                    {"Description": "Idle Port", "Watts": 15},
+                    {"Description": "USB-C Dock PD", "Watts": 100, "AdapterVoltage": 20000, "Current": 5000},
+                ],
+            },
+            mac_model="Mac16,7",
+        )
+        self.assertEqual(snap.status, PowerStatus.EXTERNAL_NOT_CHARGING)
+        assert snap.charger is not None
+        self.assertEqual(snap.charger.display_name, "USB-C Dock PD")
+        self.assertEqual(snap.charger.reported_watts, 100.0)
+
+    def test_usb_pd_31_epr_active_profile_synthesis(self) -> None:
+        # Real macOS Apple 140W EPR behavior: UsbHvcHvcIndex=7 (28V x 5A), while UsbHvcMenu only has indices 0..3 (5V..20V).
+        snap = parse_battery_dict(
+            {
+                "BatteryInstalled": True,
+                "ExternalConnected": True,
+                "IsCharging": True,
+                "FullyCharged": False,
+                "CurrentCapacity": 85,
+                "MaxCapacity": 100,
+                "AdapterDetails": {
+                    "Name": "140W USB-C Power Adapter",
+                    "Manufacturer": "Apple Inc.",
+                    "Model": "0x7019",
+                    "Watts": 140,
+                    "AdapterVoltage": 28000,
+                    "Current": 4990,
+                    "UsbHvcHvcIndex": 7,
+                    "UsbHvcMenu": [
+                        {"Index": 0, "MaxVoltage": 5000, "MaxCurrent": 2960},
+                        {"Index": 1, "MaxVoltage": 9000, "MaxCurrent": 2980},
+                        {"Index": 2, "MaxVoltage": 15000, "MaxCurrent": 2990},
+                        {"Index": 3, "MaxVoltage": 20000, "MaxCurrent": 4990},
+                    ],
+                },
+            },
+            mac_model="Mac16,7",
+        )
+        assert snap.charger is not None
+        self.assertEqual(len(snap.charger.usb_pd_profiles), 5)
+        active = [p for p in snap.charger.usb_pd_profiles if p.is_active]
+        self.assertEqual(len(active), 1)
+        self.assertEqual(active[0].max_voltage_mv, 28000)
+        self.assertAlmostEqual(active[0].max_watts or 0.0, 139.72, places=2)
+
+    def test_no_battery_and_plain_report_parity(self) -> None:
+        snap = parse_battery_dict(None, mac_model="Mac14,13")
+        self.assertEqual(snap.status, PowerStatus.NO_BATTERY)
+        report = render_plain_text_report(snap)
+        self.assertIn("Mac model: Mac14,13", report)
+        self.assertIn("No internal battery detected; charging information is unavailable", report)
+
+        charging = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING, step=0)
+        full_report = render_plain_text_report(charging)
+        self.assertIn("Status: Charging", full_report)
+        self.assertIn("Reported charger power limit (not live): 96.00 W", full_report)
+        self.assertIn("USB PD profiles: 5.00 V × 3.00 A", full_report)
+        self.assertIn("Note: System readings may refresh at different times.", full_report)
+
+    def test_parse_macos_top_power_and_helper_aggregation(self) -> None:
+        sample = """
+PID    COMMAND          %CPU POWER
+100    Google Chrome He 0.0  0.0
+200    WindowServer     0.0  0.0
+
+PID    COMMAND          %CPU POWER
+599    WindowServer     32.8 33.6
+8475   top              8.7  8.7
+1001   Google Chrome He 15.0 15.2
+1002   Google Chrome He 10.5 10.8
+62745  ZoomCefHelper (R 6.3  6.3
+"""
+        consumers = parse_macos_top_power(sample)
+        names = [c.name for c in consumers]
+        self.assertNotIn("top", names)
+        self.assertEqual(consumers[0].name, "Display / GPU")
+        self.assertEqual(consumers[0].kind, "display")
+        self.assertEqual(consumers[1].name, "Google Chrome")
+        self.assertAlmostEqual(consumers[1].energy_impact, 26.0, places=1)
+        self.assertEqual(consumers[2].name, "Zoom")
+
+    def test_unplug_at_100_percent_and_synchronous_telemetry_power(self) -> None:
+        snap_stale = parse_battery_dict(
+            {
+                "BatteryInstalled": True,
+                "ExternalConnected": False,
+                "IsCharging": False,
+                "FullyCharged": True,
+                "CurrentCapacity": 100,
+                "MaxCapacity": 100,
+                "Voltage": 12720,
+                "InstantAmperage": 0,
+                "PowerTelemetryData": {
+                    "SystemPowerIn": 0,
+                    "SystemLoad": 28000,
+                    "BatteryPower": 0,
+                },
+            },
+            mac_model="Mac16,7",
+        )
+        self.assertEqual(snap_stale.status, PowerStatus.ON_BATTERY)
+        assert snap_stale.battery is not None
+        self.assertAlmostEqual(snap_stale.battery.net_power_w or 0.0, -28.0, places=2)
+        self.assertLess(snap_stale.battery.current_ma or 0, 0)
+
+        snap_sync = parse_battery_dict(
+            {
+                "BatteryInstalled": True,
+                "ExternalConnected": False,
+                "IsCharging": False,
+                "FullyCharged": True,
+                "CurrentCapacity": 100,
+                "MaxCapacity": 100,
+                "Voltage": 12533,
+                "InstantAmperage": -1367,
+                "PowerTelemetryData": {
+                    "SystemPowerIn": 0,
+                    "SystemLoad": 17732,
+                    "BatteryPower": -17732,
+                },
+            },
+            mac_model="Mac16,7",
+        )
+        self.assertEqual(snap_sync.status, PowerStatus.ON_BATTERY)
+        assert snap_sync.battery is not None
+        self.assertAlmostEqual(snap_sync.battery.net_power_w or 0.0, -17.732, places=3)
+        self.assertAlmostEqual(snap_sync.effective_system_load_w or 0.0, 17.732, places=3)
+
+        snap_unplug_mid_chg = parse_battery_dict(
+            {
+                "BatteryInstalled": True,
+                "ExternalConnected": False,
+                "IsCharging": False,
+                "FullyCharged": False,
+                "CurrentCapacity": 96,
+                "MaxCapacity": 100,
+                "Voltage": 12580,
+                "InstantAmperage": 1800,
+                "PowerTelemetryData": {
+                    "SystemPowerIn": 0,
+                    "SystemLoad": 18500,
+                    "BatteryPower": 22700,
+                },
+            },
+            mac_model="Mac16,7",
+        )
+        self.assertEqual(snap_unplug_mid_chg.status, PowerStatus.ON_BATTERY)
+        assert snap_unplug_mid_chg.battery is not None
+        self.assertAlmostEqual(snap_unplug_mid_chg.battery.net_power_w or 0.0, -18.5, places=2)
+        self.assertLess(snap_unplug_mid_chg.battery.current_ma or 0, 0)
+
+        snap_bdata_fb = parse_battery_dict(
+            {
+                "BatteryInstalled": True,
+                "ExternalConnected": False,
+                "IsCharging": False,
+                "CurrentCapacity": 100,
+                "MaxCapacity": 100,
+                "Voltage": 12422,
+                "InstantAmperage": 0,
+                "BatteryData": {"BatteryPower": -24500},
+                "PowerTelemetryData": {"SystemPowerIn": 0, "SystemLoad": 0, "BatteryPower": 0},
+            },
+            mac_model="Mac16,7",
+        )
+        self.assertFalse(snap_bdata_fb.is_waiting_smc)
+        assert snap_bdata_fb.battery is not None
+        self.assertAlmostEqual(snap_bdata_fb.battery.net_power_w or 0.0, -24.5, places=2)
+        self.assertAlmostEqual(snap_bdata_fb.effective_system_load_w or 0.0, 24.5, places=2)
+
+        snap_all_zero = parse_battery_dict(
+            {
+                "BatteryInstalled": True,
+                "ExternalConnected": False,
+                "IsCharging": False,
+                "CurrentCapacity": 100,
+                "MaxCapacity": 100,
+                "Voltage": 12690,
+                "InstantAmperage": 0,
+                "PowerTelemetryData": {"SystemPowerIn": 0, "SystemLoad": 0, "BatteryPower": 0},
+            },
+            mac_model="Mac16,7",
+        )
+        self.assertTrue(snap_all_zero.is_waiting_smc)
+        self.assertIsNone(snap_all_zero.effective_system_load_w)
+        assert snap_all_zero.battery is not None
+        self.assertIsNone(snap_all_zero.battery.net_power_w)
+        self.assertIsNone(snap_all_zero.battery.current_ma)
+
+        self.assertEqual(normalize_consumer_name("SeaTalk Helper (")[0], "SeaTalk")
+
+
+class TestCanvasAndDashboard(unittest.TestCase):
+    def test_cjk_width_and_truncation(self) -> None:
+        self.assertEqual(text_width("ABC"), 3)
+        self.assertEqual(text_width("充电监控"), 8)
+        self.assertEqual(text_width("MacBook 充电"), 12)
+        self.assertLessEqual(text_width(truncate_text("MacBook 充电监控实时显示", 10)), 10)
+
+    def test_braille_canvas_pixels(self) -> None:
+        b = BrailleCanvas(4, 2)
+        b.draw_line(0, 0, 7, 7, 2)
+        c = Canvas(4, 2)
+        b.blit_to(c, 0, 0, grid_fg=8)
+        self.assertTrue(ord(c.grid[0][0].ch) >= 0x2801)
+
+    def test_dashboard_exact_row_widths_across_sizes_languages_and_themes(self) -> None:
+        for width, height in ((80, 24), (112, 34), (140, 40), (48, 16)):
+            for lang in ("zh", "en"):
+                for scenario in DemoScenario:
+                    for theme in (THEMES[0], THEMES[-1]):
+                        snap = DemoTelemetryProvider.make_snapshot(scenario, step=12)
+                        hist = DemoTelemetryProvider.make_demo_history(scenario, count=40)
+                        state = DashboardState(
+                            snapshot=snap,
+                            history=hist,
+                            consumers=DemoTelemetryProvider.make_demo_consumers(step=2),
+                            theme=theme,
+                            strings=Strings(lang),
+                            is_demo=True,
+                            show_help=(width == 112 and scenario == DemoScenario.FAST_CHARGING),
+                        )
+                        canvas = render_dashboard(width, height, state)
+                        self.assertEqual(len(canvas.grid), height)
+                        plain_lines = canvas.render_ansi(truecolor=False, full_screen=False).split("\n")
+                        self.assertEqual(len(plain_lines), height)
+                        for row_idx, line in enumerate(plain_lines):
+                            clean = line.replace("\033[0m", "")
+                            self.assertEqual(
+                                text_width(clean),
+                                width,
+                                f"Width mismatch at row {row_idx} for {width}x{height} {lang} {scenario}",
+                            )
+
+    def test_keyboard_interactions(self) -> None:
+        provider = DemoTelemetryProvider(DemoScenario.FAST_CHARGING, initial_step=58)
+        app = PwtopApp(provider=provider, is_demo=True, preload_demo_history=True)
+        app.poll_once()
+
+        self.assertEqual(app.lang, "en")
+        app.handle_key("l")
+        self.assertEqual(app.lang, "zh")
+
+        app.handle_key(" ")
+        self.assertTrue(app.paused)
+        app.handle_key("1")
+        self.assertFalse(app.paused)
+        self.assertEqual(app.interval_sec, 1.0)
+
+        prev_theme = app.theme.name
+        app.handle_key("t")
+        self.assertNotEqual(app.theme.name, prev_theme)
+
+        app.handle_key("g")
+        self.assertEqual(app.build_state().chart_mode, "input")
+
+        self.assertEqual(app.build_state().right_panel_mode, "top")
+        app.handle_key("v")
+        self.assertEqual(app.build_state().right_panel_mode, "battery_wave")
+
+        app.handle_key("?")
+        self.assertTrue(app.show_help)
+        app.handle_key("x")
+        self.assertFalse(app.show_help)
+
+        app.handle_key("d")
+        self.assertEqual(provider.scenario, DemoScenario.ON_BATTERY)
+
+        app.handle_key("q")
+        self.assertFalse(app._running)
+
+
+if __name__ == "__main__":
+    unittest.main()
