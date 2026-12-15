@@ -23,6 +23,7 @@ from .telemetry import (
     DemoTelemetryProvider,
     PowerConsumer,
     PowerSnapshot,
+    PowerStatus,
     SystemTelemetryProvider,
     TelemetrySample,
     TopConsumersMonitor,
@@ -32,12 +33,7 @@ from .themes import THEMES, Theme, theme_by_name
 from .widgets import DashboardState, render_dashboard
 
 _CHART_MODES = ("all", "input", "load", "battery")
-_DEMO_SCENARIOS = (
-    DemoScenario.FAST_CHARGING,
-    DemoScenario.ON_BATTERY,
-    DemoScenario.FULLY_CHARGED,
-    DemoScenario.NO_BATTERY,
-)
+_DEMO_SCENARIOS = tuple(DemoScenario)
 
 
 def _positive_interval(value: str) -> float:
@@ -114,29 +110,32 @@ class PwtopApp:
         self.toast_message = message
         self.toast_until = time.monotonic() + duration
 
-    def poll_once(self) -> None:
+    @property
+    def is_desktop(self) -> bool:
+        return self.snapshot is not None and self.snapshot.status == PowerStatus.NO_BATTERY
+
+    def poll_once(self, *, wait_for_consumers: bool = False) -> None:
         try:
             snap = self.provider.read_snapshot()
+            if self.snapshot and self.is_desktop != (snap.status == PowerStatus.NO_BATTERY):
+                if not self.is_demo:
+                    self.history.clear()
+                self.chart_mode_index = 0
+                self.right_panel_mode = "top"
             self.snapshot = snap
             self.error_message = None
-            if snap.battery is not None and not snap.is_waiting_smc:
-                self.history.append(
-                    TelemetrySample(
-                        timestamp=snap.sample_time,
-                        input_power_w=(snap.telemetry.system_power_in_w or 0.0) if snap.telemetry else 0.0,
-                        system_load_w=snap.effective_system_load_w or 0.0,
-                        net_battery_power_w=snap.battery.net_power_w or 0.0,
-                        battery_percent=snap.battery.level_percent,
-                    )
-                )
+            if not snap.is_waiting_smc and (not self.is_desktop or snap.effective_system_load_w is not None):
+                self.history.append(TelemetrySample.from_snapshot(snap))
                 if len(self.history) > self.max_history:
                     del self.history[: len(self.history) - self.max_history]
             if self.is_demo and isinstance(self.provider, DemoTelemetryProvider):
                 self.top_consumers = DemoTelemetryProvider.make_demo_consumers(step=self.provider.step)
             elif self._top_monitor is not None:
-                latest = self._top_monitor.latest()
-                if latest:
-                    self.top_consumers = latest
+                # Snapshot output has no background thread to populate the desktop ranking.
+                if wait_for_consumers and self.is_desktop:
+                    self.top_consumers = self._top_monitor.sample_once()
+                else:
+                    self.top_consumers = self._top_monitor.latest()
         except Exception as exc:  # noqa: BLE001
             self.error_message = str(exc)
 
@@ -189,8 +188,9 @@ class PwtopApp:
         elif ch in ("-", "_"):
             self.interval_sec = max(1.0, round(self.interval_sec - 1.0, 1))
         elif ch in ("g", "G"):
-            self.chart_mode_index = (self.chart_mode_index + 1) % len(_CHART_MODES)
-        elif ch in ("v", "V"):
+            modes = _CHART_MODES[:-1] if self.is_desktop else _CHART_MODES
+            self.chart_mode_index = (self.chart_mode_index + 1) % len(modes)
+        elif ch in ("v", "V") and not self.is_desktop:
             self.right_panel_mode = "battery_wave" if self.right_panel_mode == "top" else "top"
         elif ch in ("t", "T"):
             self.theme_index = (self.theme_index + 1) % len(THEMES)
@@ -198,7 +198,7 @@ class PwtopApp:
             self.lang = "en" if self.lang == "zh" else "zh"
         elif ch in ("c", "C"):
             if self.snapshot is not None:
-                report = render_plain_text_report(self.snapshot)
+                report = render_plain_text_report(self.snapshot, self.build_state().consumers)
                 if _copy_to_clipboard(report):
                     self.set_toast(self.strings.copied_toast, 2.2)
                 else:
@@ -219,7 +219,7 @@ class PwtopApp:
     def run_interactive(self, truecolor: bool = True) -> int:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             # Non-TTY fallback: render one frame
-            self.poll_once()
+            self.poll_once(wait_for_consumers=True)
             cols, rows = shutil.get_terminal_size((108, 34))
             sys.stdout.write(self.render_frame(cols, rows, truecolor=truecolor, full_screen=False) + "\n")
             sys.stdout.flush()
@@ -335,13 +335,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--demo",
-        action="store_true",
-        help="Run with realistic animated demo telemetry (press 'd' to switch scenarios)",
+        nargs="?",
+        const=DemoScenario.FAST_CHARGING.value,
+        choices=[scenario.value for scenario in _DEMO_SCENARIOS],
+        help="Preview animated telemetry, e.g. --demo mac-mini (press 'd' to switch scenarios)",
     )
     parser.add_argument(
         "--scenario",
-        choices=("charging", "battery", "full", "no_battery"),
-        default="charging",
+        choices=[scenario.value for scenario in _DEMO_SCENARIOS],
         help="Initial demo scenario when --demo is enabled (default: charging)",
     )
     parser.add_argument(
@@ -387,7 +388,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     truecolor = not args.no_color and ("NO_COLOR" not in os.environ) and (os.environ.get("TERM") != "dumb")
 
     if args.demo:
-        scenario = DemoScenario(args.scenario)
+        scenario = DemoScenario(args.scenario or args.demo)
         provider: SystemTelemetryProvider | DemoTelemetryProvider = DemoTelemetryProvider(
             scenario=scenario, initial_step=58
         )
@@ -399,21 +400,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         interval_sec=args.interval,
         theme=theme,
         lang=lang,
-        is_demo=args.demo,
-        preload_demo_history=args.demo,
+        is_demo=bool(args.demo),
+        preload_demo_history=bool(args.demo),
     )
 
     if args.plain:
-        app.poll_once()
+        app.poll_once(wait_for_consumers=True)
         if app.error_message:
             print(f"Failed to read power information: {app.error_message}", file=sys.stderr)
             return 1
         assert app.snapshot is not None
-        print(render_plain_text_report(app.snapshot))
+        print(render_plain_text_report(app.snapshot, app.top_consumers))
         return 0
 
     if args.once:
-        app.poll_once()
+        app.poll_once(wait_for_consumers=True)
         cols, rows = args.size or shutil.get_terminal_size((112, 34))
         sys.stdout.write(app.render_frame(cols, rows, truecolor=truecolor, full_screen=False) + "\n")
         sys.stdout.flush()

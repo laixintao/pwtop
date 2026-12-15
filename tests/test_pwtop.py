@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import plistlib
+import struct
 import unittest
 
 from pwtop.app import PwtopApp
 from pwtop.canvas import BrailleCanvas, Canvas, text_width, truncate_text
 from pwtop.i18n import Strings
+from pwtop.smc import _decode_sensor
 from pwtop.telemetry import (
     DemoScenario,
     DemoTelemetryProvider,
     PowerStatus,
+    PowerTelemetry,
     normalize_consumer_name,
     parse_battery_dict,
     parse_ioreg_plist,
@@ -189,7 +192,9 @@ class TestTelemetryParsing(unittest.TestCase):
         self.assertEqual(snap.status, PowerStatus.NO_BATTERY)
         report = render_plain_text_report(snap)
         self.assertIn("Mac model: Mac14,13", report)
-        self.assertIn("No internal battery detected; charging information is unavailable", report)
+        self.assertIn("Power source: AC (no internal battery)", report)
+        self.assertIn("DC input power: Not available", report)
+        self.assertIn("System load power: Not available", report)
 
         charging = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING, step=0)
         full_report = render_plain_text_report(charging)
@@ -197,6 +202,28 @@ class TestTelemetryParsing(unittest.TestCase):
         self.assertIn("Reported charger power limit (not live): 96.00 W", full_report)
         self.assertIn("USB PD profiles: 5.00 V × 3.00 A", full_report)
         self.assertIn("Note: System readings may refresh at different times.", full_report)
+
+    def test_smc_formats_and_invalid_readings(self) -> None:
+        self.assertEqual(_decode_sensor(b"flt ", struct.pack("<f", 78.125)), 78.125)
+        self.assertEqual(_decode_sensor(b"sp96", (67 * 64 + 16).to_bytes(2, "big")), 67.25)
+        self.assertEqual(_decode_sensor(b"fp88", bytes([12, 128])), 12.5)
+        for value in (0, -1, float("inf"), float("nan")):
+            self.assertIsNone(_decode_sensor(b"flt ", struct.pack("<f", value)))
+        self.assertIsNone(_decode_sensor(b"sp96", b"\xff\xff"))
+        self.assertIsNone(_decode_sensor(b"flt ", b"\x00"))
+        self.assertIsNone(_decode_sensor(b"ui16", b"\x00\x01"))
+
+    def test_desktop_estimates_are_identified(self) -> None:
+        for field, label in (("SystemLoad", "estimated from load"), ("SystemPowerIn", "estimated from input")):
+            snap = parse_battery_dict(
+                {"BatteryInstalled": False, "PowerTelemetryData": {field: 12500}}, mac_model="Mac16,10"
+            )
+            self.assertEqual(snap.effective_input_w, 12.5)
+            self.assertEqual(snap.effective_system_load_w, 12.5)
+            self.assertIn(label, render_plain_text_report(snap))
+        dc = PowerTelemetry().with_desktop_sensors({"VD0R": 12.0, "ID0R": 1.25})
+        self.assertEqual(dc.system_power_in_w, 15.0)
+        self.assertEqual(dc.input_sensor, "V × A")
 
     def test_parse_macos_top_power_and_helper_aggregation(self) -> None:
         sample = """
@@ -332,6 +359,30 @@ PID    COMMAND          %CPU POWER
 
 
 class TestCanvasAndDashboard(unittest.TestCase):
+    def test_desktop_demo_cycle_and_controls(self) -> None:
+        provider = DemoTelemetryProvider(DemoScenario.FULLY_CHARGED, initial_step=58)
+        app = PwtopApp(provider=provider, is_demo=True, preload_demo_history=True)
+        app.poll_once()
+        app.handle_key("v")
+        app.handle_key("d")
+        for scenario in (DemoScenario.NO_BATTERY, DemoScenario.MAC_MINI):
+            self.assertEqual(provider.scenario, scenario)
+            self.assertTrue(app.history)
+            self.assertTrue(all(p.system_load_w > 0 and p.battery_percent is None for p in app.history))
+            app.handle_key("v")
+            self.assertEqual(app.build_state().right_panel_mode, "top")
+            for mode in ("input", "load", "all"):
+                app.handle_key("g")
+                self.assertEqual(app.build_state().chart_mode, mode)
+            app.handle_key("l")
+            frame = app.render_frame(80, 24, truecolor=False, full_screen=False)
+            for label in ("电源输入", "整机负载", "无内置电池", "功率收支覆盖图", "耗电排行"):
+                self.assertIn(label, frame)
+            app.handle_key("l")
+            app.handle_key("d")
+        self.assertEqual(provider.scenario, DemoScenario.FAST_CHARGING)
+        self.assertIn("USB PD", app.render_frame(116, 34, truecolor=False, full_screen=False))
+
     def test_cjk_width_and_truncation(self) -> None:
         self.assertEqual(text_width("ABC"), 3)
         self.assertEqual(text_width("充电监控"), 8)

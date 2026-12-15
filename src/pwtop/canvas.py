@@ -485,7 +485,8 @@ class Canvas:
                         parts.append(f"\033[{';'.join(sgr)}m")
                     cur_state = state
                 parts.append(cell.ch)
-            parts.append("\033[0m")
+            if truecolor:
+                parts.append("\033[0m")
 
         if full_screen:
             parts.append("\033[?2026l")

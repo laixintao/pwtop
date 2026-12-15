@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes as ct
 import math
 import struct
+from functools import lru_cache
 from typing import Optional
 
 
@@ -69,11 +70,11 @@ def _read_sensor(io: ct.CDLL, connection: ct.c_uint32, key: str) -> Optional[flo
     return _decode_sensor(info.type.to_bytes(4, "big"), bytes(reply.payload[:info.size]))
 
 
-def read_power_sensors() -> dict[str, float]:
-    """Read system watts and DC input sensors when available. VMs often expose none."""
+@lru_cache(maxsize=1)
+def _iokit() -> Optional[ct.CDLL]:
+    """Resolve the native functions once, only on a desktop live poll."""
     try:
         io = ct.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
-        task = ct.c_uint32.in_dll(ct.CDLL(None), "mach_task_self_")
         io.IOServiceMatching.argtypes = [ct.c_char_p]
         io.IOServiceMatching.restype = ct.c_void_p
         io.IOServiceGetMatchingService.argtypes = [ct.c_uint32, ct.c_void_p]
@@ -83,7 +84,19 @@ def read_power_sensors() -> dict[str, float]:
         io.IOConnectCallStructMethod.argtypes = [
             ct.c_uint32, ct.c_uint32, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.POINTER(ct.c_size_t)
         ]
-    except (OSError, AttributeError, ValueError):
+        return io
+    except (OSError, AttributeError):
+        return None
+
+
+def read_power_sensors() -> dict[str, float]:
+    """Read system watts and DC input sensors when available. VMs often expose none."""
+    io = _iokit()
+    if io is None:
+        return {}
+    try:
+        task = ct.c_uint32.in_dll(ct.CDLL(None), "mach_task_self_")
+    except (OSError, ValueError):
         return {}
 
     service = io.IOServiceGetMatchingService(0, io.IOServiceMatching(b"AppleSMC"))

@@ -5,12 +5,13 @@
 [![CI](https://github.com/laixintao/pwtop/actions/workflows/ci.yml/badge.svg)](https://github.com/laixintao/pwtop/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/laixintao/pwtop/blob/main/LICENSE)
 
-Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powered by `ioreg` (`AppleSmartBattery`), `top`, and Python 3's standard library — **no `sudo` required**.
+Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powered by `ioreg`, AppleSMC, `top`, and Python 3's standard library. **No `sudo` required.**
 
 ![pwtop screenshot](https://raw.githubusercontent.com/laixintao/pwtop/main/docs/screenshot.png)
 
 ## Features
 
+- **Mac mini, Mac Studio, iMac & Mac Pro** keep the INPUT and SYSTEM wattmeters, power history and top consumers. The battery panel shows “No internal battery”.
 - **Unified 2-Tier Power Topology (Zero Duplication)**:
   - **Input · USB PD (SPR + USB PD 3.1 EPR)**: Big rounded live input wattage, adapter name & negotiated wattage limit, live `V / A` load gauges, conversion loss, and ascending USB PD profile pillars (including `28V / 140W` EPR synthesis).
   - **Battery & Capacity Tank**: Big `%` & `±W` instrument digits, `HP` battery health bar, synchronized `Volt · Curr`, `mAh · cycles`, and a 3-pillar `CUR / MAX / DSN` capacity tank.
@@ -56,15 +57,31 @@ pwtop -i 1
 pwtop --theme light
 pwtop --lang zh
 
-# Demo mode (press 'd' to cycle Charging / Battery / Full / No Battery)
+# Demo mode (press 'd' to cycle the scenarios)
 pwtop --demo
+
+# Preview the M4 Mac mini or Intel Mac mini with simulated readings
+pwtop --demo mac-mini
+pwtop --demo --scenario no_battery
 
 # Render a single TrueColor TUI snapshot and exit
 pwtop --once
 
-# Print plain-text ioreg report and exit
+# Print a plain-text power report and exit
 pwtop --plain
 ```
+
+### Desktop power readings
+
+Run `pwtop` on a desktop Mac for live data. When macOS reports no internal battery,
+pwtop reads AppleSMC through IOKit. INPUT shows DC power inside the Mac (`PDTR` or
+`PD0R`). SYSTEM shows total system power (`PSTR`). The two can match on a Mac mini.
+Measuring AC consumption at the wall requires a separate meter.
+
+Available sensors vary by model. A leading `≈` marks a calculated current or a
+wattmeter estimated from the other side of the direct power connection. If neither
+power reading is available, the meters show dashes and TOP CONSUMERS shows
+relative energy impact from macOS `top`. No watts are inferred from process scores.
 
 ### Keyboard Shortcuts
 
@@ -75,8 +92,8 @@ pwtop --plain
 | `Space` / `p` | Pause / resume live polling |
 | `1` / `2` / `5` | Set refresh interval (`1s` / `2s` / `5s`) |
 | `+` / `-` | Increase / decrease refresh interval |
-| `g` | Cycle chart series filter (`All` / `Input` / `Load` / `Battery`) |
-| `v` | Toggle right lower panel (`Top Consumers` / `Battery Flow`) |
+| `g` | Cycle chart series (`All` / `Input` / `Load`, plus `Battery` on MacBooks) |
+| `v` | Toggle `Top Consumers` / `Battery Flow` on MacBooks |
 | `c` | Copy plain-text report to clipboard (`pbcopy`) |
 | `t` | Cycle TrueColor theme |
 | `l` | Toggle language (`EN` / `中文`) |
@@ -120,6 +137,7 @@ make patch   # or make minor / make major
 │       ├── __main__.py
 │       ├── py.typed
 │       ├── telemetry.py
+│       ├── smc.py
 │       ├── canvas.py
 │       ├── widgets.py
 │       ├── themes.py

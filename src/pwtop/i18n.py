@@ -214,13 +214,17 @@ class Strings:
 
     @property
     def no_battery_title(self) -> str:
-        return self._t("未检测到内置电池", "No Internal Battery Detected")
+        return self._t("无内置电池", "No internal battery")
 
     @property
-    def no_battery_desc(self) -> str:
+    def energy_impact(self) -> str:
+        return self._t("能耗影响", "Energy impact")
+
+    @property
+    def desktop_disclaimer(self) -> str:
         return self._t(
-            "当前 Mac 无内置电池，无法读取充放电与电源适配器遥测信息。",
-            "No internal battery detected; charging information is unavailable.",
+            "≈ 表示估算。输入为直流功率，插座功耗需另行测量。",
+            "≈ marks estimates. Input is DC power inside the Mac.",
         )
 
     # Chart
