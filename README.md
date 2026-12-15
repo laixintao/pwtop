@@ -88,8 +88,10 @@ make test
 # Preview a patch bump without modifying files
 make dry-run
 
-# One-command release: test -> bump version (commit + tag) -> build -> uv publish -> git push
-UV_PUBLISH_TOKEN=pypi-xxxx make patch   # or make minor / make major
+# One-command release (zero local PyPI token needed):
+# Runs tests -> bumps version (commit + vX.Y.Z tag) -> pushes to GitHub
+# GitHub Actions (.github/workflows/release.yml) builds & publishes to PyPI via Trusted Publishing
+make patch   # or make minor / make major
 ```
 
 ## Project Layout

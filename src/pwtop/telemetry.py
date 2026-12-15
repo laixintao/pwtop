@@ -383,6 +383,11 @@ def parse_battery_dict(
     raw_cur_cap = _opt_int(battery_dict.get("AppleRawCurrentCapacity")) or _opt_int(bdata.get("AppleRawCurrentCapacity"))
     raw_max_cap = _opt_int(battery_dict.get("AppleRawMaxCapacity")) or _opt_int(bdata.get("AppleRawMaxCapacity"))
     design_cap = _opt_int(battery_dict.get("DesignCapacity")) or _opt_int(bdata.get("DesignCapacity"))
+    # Legacy Intel MacBooks (macOS 10.15-12) expose raw mAh directly in MaxCapacity/CurrentCapacity (>100)
+    if raw_max_cap is None and maximum is not None and maximum > 100:
+        raw_max_cap = int(maximum)
+        if raw_cur_cap is None and capacity is not None:
+            raw_cur_cap = int(capacity)
 
     battery = BatteryMetrics(
         is_installed=True,
@@ -491,6 +496,10 @@ def parse_ioreg_plist(
     chip_name: Optional[str] = None,
     sample_time: Optional[datetime.datetime] = None,
 ) -> PowerSnapshot:
+    # Desktop Macs (Mac mini / Studio / iMac / Mac Pro) and macOS VMs have no AppleSmartBattery
+    # node, so `ioreg -a -r -c AppleSmartBattery` exits 0 with empty stdout.
+    if not raw_bytes or not raw_bytes.strip():
+        return parse_battery_dict(None, mac_model=mac_model, chip_name=chip_name, sample_time=sample_time)
     batteries = plistlib.loads(raw_bytes)
     first = batteries[0] if isinstance(batteries, list) and batteries else (batteries if isinstance(batteries, dict) else None)
     return parse_battery_dict(first, mac_model=mac_model, chip_name=chip_name, sample_time=sample_time)

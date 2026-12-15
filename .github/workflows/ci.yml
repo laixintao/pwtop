@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-macos-matrix:
+    name: macOS (${{ matrix.os }} · Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Intel x86_64 macOS 15 (tests Intel sysctl/ioreg/top + Python 3.9 minimum & 3.13)
+          - os: macos-15-intel
+            python-version: "3.9"
+          - os: macos-15-intel
+            python-version: "3.13"
+          # Apple Silicon arm64 macOS 15 Sequoia
+          - os: macos-15
+            python-version: "3.9"
+          - os: macos-15
+            python-version: "3.12"
+          - os: macos-15
+            python-version: "3.14"
+          # Latest Apple Silicon macOS runner
+          - os: macos-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.14"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Print macOS runner hardware info
+        run: |
+          uname -a
+          sw_vers
+          sysctl -n hw.model || true
+          sysctl -n machdep.cpu.brand_string || true
+
+      - name: Run full test suite (cross-Mac matrix + live macOS smoke test)
+        run: uv run --no-dev --python ${{ matrix.python-version }} python -m unittest discover -s tests -v
+
+      - name: Verify CLI across demo scenarios & live macOS commands
+        run: |
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --version
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --scenario charging --once --size 116x34 --no-color > /dev/null
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --scenario battery --once --size 80x24 --no-color > /dev/null
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --scenario full --lang zh --once --size 120x36 --no-color > /dev/null
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --scenario no_battery --once --size 100x30 --no-color > /dev/null
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --plain > /dev/null
+          # Live macOS runner execution (gracefully handles VM without internal battery!)
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --plain
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --once --size 116x34 --no-color > /dev/null
+
+  test-python-versions:
+    name: Python Compatibility (Ubuntu · Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Run unit & cross-Mac hardware fixture tests
+        run: uv run --no-dev --python ${{ matrix.python-version }} python -m unittest discover -s tests -v
+
+      - name: Verify demo mode & graceful non-macOS guard
+        run: |
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --version
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --once --size 116x34 --no-color > /dev/null
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --plain > /dev/null
+          if uv run --no-dev --python ${{ matrix.python-version }} pwtop --plain 2>/dev/null; then
+            echo "Expected non-macOS live mode to exit non-zero"
+            exit 1
+          fi
+
+  build-and-package-check:
+    name: Build & Pip Install Verification (PyPI Readiness)
+    runs-on: macos-latest
+    needs: [test-macos-matrix, test-python-versions]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build sdist and wheel
+        run: |
+          rm -rf dist
+          uv build
+          ls -la dist/
+
+      - name: Verify wheel contents (py.typed, LICENSE, no leftover files)
+        run: |
+          python3 -c '
+          import glob, zipfile
+          whl = glob.glob("dist/pwtop-*.whl")[0]
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+          print("\n".join(names))
+          assert "pwtop/__init__.py" in names, "missing pwtop/__init__.py"
+          assert "pwtop/py.typed" in names, "missing pwtop/py.typed"
+          assert any(n.endswith("LICENSE") for n in names), "missing LICENSE in dist-info"
+          assert not any("macbook_charging_info" in n for n in names), "stale package leaked into wheel!"
+          '
+
+      - name: Test clean pip install from wheel
+        run: |
+          python3 -m venv /tmp/venv-wheel
+          /tmp/venv-wheel/bin/pip install --no-deps dist/pwtop-*.whl
+          /tmp/venv-wheel/bin/pwtop --version
+          /tmp/venv-wheel/bin/pwtop --demo --once --size 116x34 --no-color > /dev/null
+          /tmp/venv-wheel/bin/python -m pwtop --plain
+
+      - name: Test clean pip install from sdist
+        run: |
+          python3 -m venv /tmp/venv-sdist
+          /tmp/venv-sdist/bin/pip install dist/pwtop-*.tar.gz
+          /tmp/venv-sdist/bin/pwtop --version
+          /tmp/venv-sdist/bin/pwtop --demo --plain > /dev/null

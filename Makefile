@@ -4,12 +4,12 @@ help:
 	@echo "pwtop Makefile targets:"
 	@echo "  make sync      Sync virtualenv & dev dependencies"
 	@echo "  make test      Run unit test suite"
-	@echo "  make build     Clean dist/ and build sdist + wheel"
-	@echo "  make publish   Upload dist/* to PyPI via uv publish"
+	@echo "  make build     Clean dist/ and build sdist + wheel locally"
+	@echo "  make publish   Upload dist/* to PyPI manually via uv publish"
 	@echo "  make dry-run   Preview patch version bump without modifying files"
-	@echo "  make patch     Test -> bump patch (commit + tag) -> build -> upload PyPI -> push"
-	@echo "  make minor     Test -> bump minor (commit + tag) -> build -> upload PyPI -> push"
-	@echo "  make major     Test -> bump major (commit + tag) -> build -> upload PyPI -> push"
+	@echo "  make patch     Test -> bump patch (commit + tag) -> push (triggers GitHub Actions PyPI release)"
+	@echo "  make minor     Test -> bump minor (commit + tag) -> push (triggers GitHub Actions PyPI release)"
+	@echo "  make major     Test -> bump major (commit + tag) -> push (triggers GitHub Actions PyPI release)"
 	@echo "  make clean     Remove build artifacts"
 
 sync:
@@ -32,9 +32,7 @@ dry-run:
 
 _release: test
 	uv run bump-my-version bump $(PART)
-	$(MAKE) build
-	$(MAKE) publish
-	@if git remote | grep -q .; then git push && git push --tags; else echo "No git remote configured; skipping git push."; fi
+	git push && git push --tags
 
 patch:
 	@$(MAKE) _release PART=patch

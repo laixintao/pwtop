@@ -265,16 +265,18 @@ def _draw_hero_cards(
     c = snap.charger
 
     is_conn = snap.is_external_connected
-    in_w = (t.system_power_in_w or 0.0) if (is_conn and t) else 0.0
+    in_live_w: Optional[float] = t.system_power_in_w if (is_conn and t) else None
+    in_w = in_live_w or 0.0
     load_w = snap.effective_system_load_w
     net_w = b.net_power_w
     rated_w = (c.reported_watts or 0.0) if (is_conn and c) else 0.0
     profiles = c.usb_pd_profiles if (is_conn and c) else ()
 
-    in_active = is_conn and in_w > 0.1
+    # On older Intel MacBooks without PowerTelemetryData, in_live_w is None even while plugged in
+    in_active = is_conn and (in_w > 0.1 or in_live_w is None)
     batt_in = (net_w or 0.0) > 0.1
     batt_out = (net_w or 0.0) < -0.1
-    direct_sys = in_active and (load_w or 0.0) > 0.1
+    direct_sys = is_conn and in_w > 0.1 and (load_w or 0.0) > 0.1
 
     # Horizontal split: Generous left stack (merged INPUT/PD + BATTERY/CAPACITY) + wiring channel + Right SYSTEM
     wire_w = max(8, min(14, int(w * 0.11)))
@@ -351,10 +353,15 @@ def _draw_hero_cards(
         if inner_ih >= 4:
             canvas.put_centered(inner_ix, y_in + 4, inner_iw, "──┤  ├ · · ·", fg=theme.border, dim=True)
     else:
+        has_va = bool(
+            (t and (t.system_voltage_in_v is not None or t.system_current_in_a is not None))
+            or c.negotiated_voltage_v is not None
+            or c.negotiated_current_a is not None
+        )
         show_pd = bool(profiles) and inner_iw >= 62 and inner_ih >= 4
-        show_va = inner_iw >= 40
+        show_va = has_va and inner_iw >= 40
 
-        if show_pd:
+        if show_pd and show_va:
             min_pd = 25 if len(profiles) >= 5 else 20
             max_pd = 32 if len(profiles) >= 5 else 28
             watt_w = max(18, min(22, int(inner_iw * 0.29)))
@@ -364,6 +371,13 @@ def _draw_hero_cards(
             div2_x = inner_ix + inner_iw - pd_w - 2
             va_w = max(16, div2_x - 1 - va_x)
             pd_x = div2_x + 2
+        elif show_pd:
+            pd_w = max(24, min(32, int(inner_iw * 0.45)))
+            div2_x = inner_ix + inner_iw - pd_w - 2
+            watt_w = max(18, div2_x - 1 - inner_ix)
+            pd_x = div2_x + 2
+            div1_x = va_x = -1
+            va_w = 0
         elif show_va:
             watt_w = max(18, min(24, int(inner_iw * 0.44)))
             div1_x = inner_ix + watt_w + 1
@@ -376,16 +390,19 @@ def _draw_hero_cards(
             div1_x = va_x = div2_x = pd_x = -1
             va_w = pd_w = 0
 
-        # Zone 1: Big rounded Input Wattage + non-redundant adapter/utilization sub-label
-        in_num = _fmt_big_watts(in_w, watt_w, signed_plus=False)
-        canvas.draw_big_value(inner_ix, y_in + 1, watt_w, in_num, unit="W", fg=in_fg, unit_fg=theme.muted)
+        # Zone 1: Big rounded Input Wattage (or — W on Intel Macs without PowerTelemetryData)
+        in_num = _fmt_big_watts(in_live_w, watt_w, signed_plus=False)
+        in_num_fg = theme.muted if in_live_w is None else in_fg
+        canvas.draw_big_value(inner_ix, y_in + 1, watt_w, in_num, unit="W", fg=in_num_fg, unit_fg=theme.muted)
         if inner_ih >= 4:
             if c.manufacturer:
                 sub_lbl = c.manufacturer
             elif c.display_name and c.display_name != in_right:
                 sub_lbl = c.display_name
-            elif rated_w > 0:
+            elif in_live_w is not None and rated_w > 0:
                 sub_lbl = f"{int(round(in_w / rated_w * 100))}% of {rated_w:.0f}W"
+            elif rated_w > 0:
+                sub_lbl = f"Limit {rated_w:.0f}W"
             else:
                 sub_lbl = ""
             if sub_lbl:
