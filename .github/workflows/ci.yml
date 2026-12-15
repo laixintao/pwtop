@@ -55,6 +55,8 @@ jobs:
           sw_vers
           sysctl -n hw.model || true
           sysctl -n machdep.cpu.brand_string || true
+          sysctl kern.hv_vmm_present || true
+          pmset -g batt
 
       - name: Run full test suite (cross-Mac matrix + live macOS smoke test)
         run: uv run --no-dev --python ${{ matrix.python-version }} python -m unittest discover -s tests -v
@@ -65,11 +67,27 @@ jobs:
           uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --scenario charging --once --size 116x34 --no-color > /dev/null
           uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --scenario battery --once --size 80x24 --no-color > /dev/null
           uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --scenario full --lang zh --once --size 120x36 --no-color > /dev/null
-          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --scenario no_battery --once --size 100x30 --no-color > /dev/null
           uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --plain > /dev/null
-          # Live macOS runner execution (gracefully handles VM without internal battery!)
+
+      - name: Check Mac mini power panels with no battery
+        run: |
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo mac-mini --once --size 116x34 --no-color > mini.txt
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --demo --scenario no_battery --once --size 80x24 --no-color > intel.txt
+          for frame in mini.txt intel.txt; do
+            for label in "INPUT · AC" "SYSTEM" "No internal battery" "POWER BALANCE (W)" "TOP CONSUMERS" "PD0R" "PSTR"; do
+              grep -Fq "$label" "$frame" || { cat "$frame"; exit 1; }
+            done
+            grep -Eq '[0-9]+\.[0-9]+W' "$frame"
+          done
+
+      - name: Show live macOS power readings and verify the dashboard
+        run: |
           uv run --no-dev --python ${{ matrix.python-version }} pwtop --plain
-          uv run --no-dev --python ${{ matrix.python-version }} pwtop --once --size 116x34 --no-color > /dev/null
+          uv run --no-dev --python ${{ matrix.python-version }} pwtop --once --size 116x34 --no-color > live.txt
+          cat live.txt
+          for label in INPUT SYSTEM BATTERY "TOP CONSUMERS"; do
+            grep -Fq "$label" live.txt
+          done
 
   test-python-versions:
     name: Python Compatibility (Ubuntu · Python ${{ matrix.python-version }})
@@ -131,6 +149,7 @@ jobs:
               names = zf.namelist()
           print("\n".join(names))
           assert "pwtop/__init__.py" in names, "missing pwtop/__init__.py"
+          assert "pwtop/smc.py" in names, "missing desktop sensor reader"
           assert "pwtop/py.typed" in names, "missing pwtop/py.typed"
           assert any(n.endswith("LICENSE") for n in names), "missing LICENSE in dist-info"
           assert not any("macbook_charging_info" in n for n in names), "stale package leaked into wheel!"

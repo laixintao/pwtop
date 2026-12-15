@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import datetime
 import plistlib
+import subprocess
 import sys
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 from pwtop.app import PwtopApp
 from pwtop.canvas import text_width
@@ -346,8 +348,68 @@ class TestCrossMacHardwareMatrix(unittest.TestCase):
             snap = parse_ioreg_plist(raw, mac_model="Mac14,13", chip_name="Apple M2 Max")
             self.assertEqual(snap.status, PowerStatus.NO_BATTERY)
             self.assertIsNone(snap.battery)
-            self.assertIn("No internal battery detected", render_plain_text_report(snap))
+            self.assertIn("Power source: AC (no internal battery)", render_plain_text_report(snap))
             _render_and_assert_widths(self, snap, history=[])
+
+    def test_desktop_without_sensors_still_shows_live_energy_impact(self) -> None:
+        with patch.object(SystemTelemetryProvider, "_read_sysctl", side_effect=["VirtualMac2,1", "Apple M1 (Virtual)"]):
+            app = PwtopApp(SystemTelemetryProvider())
+        top = "PID COMMAND %CPU POWER\n100 WindowServer 12.3 14.5\n"
+        responses = [subprocess.CompletedProcess([], 0, stdout=out) for out in (b"", top)]
+        with patch("pwtop.telemetry.subprocess.run", side_effect=responses), patch(
+            "pwtop.telemetry.read_power_sensors", return_value={}
+        ):
+            app.poll_once(wait_for_consumers=True)
+
+        self.assertIsNone(app.error_message)
+        self.assertEqual(app.history, [])
+        frame = app.render_frame(116, 34, truecolor=False, full_screen=False)
+        for label in ("INPUT · AC", "SYSTEM", "No internal battery", "TOP CONSUMERS", "Energy impact",
+                      "Display / GPU", "14.5"):
+            self.assertIn(label, frame)
+        self.assertNotIn("0.0W", frame)
+        self.assertNotIn("Unplugged", frame)
+
+    def test_mac_mini_power_without_battery_node(self) -> None:
+        # The GitHub Intel runner reports these SMC keys but no AppleSmartBattery or ID0R.
+        with patch.object(SystemTelemetryProvider, "_read_sysctl", side_effect=["Macmini6,2", "Intel Core i7"]):
+            app = PwtopApp(SystemTelemetryProvider())
+        samples = [
+            {"PSTR": 78.095, "PD0R": 78.095, "VD0R": 12.094},
+            {"PSTR": 67.250, "PD0R": 67.250, "VD0R": 12.107},
+        ]
+        with patch("pwtop.telemetry.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=b"")), patch(
+            "pwtop.telemetry.read_power_sensors", side_effect=samples
+        ):
+            app.poll_once()
+            app.poll_once()
+
+        self.assertIsNone(app.error_message)
+        self.assertEqual([p.input_power_w for p in app.history], [78.095, 67.25])
+        self.assertEqual([p.system_load_w for p in app.history], [78.095, 67.25])
+        frame = app.render_frame(116, 34, truecolor=False, full_screen=False)
+        for label in ("INPUT · AC", "PD0R", "67.25W", "12.11V", "≈5.55A", "SYSTEM", "PSTR",
+                      "BATTERY", "No internal battery", "POWER BALANCE (W)", "TOP CONSUMERS", "■ Input"):
+            self.assertIn(label, frame)
+        for label in ("USB PD", "Unplugged", "CHG", "Batt→Sys", "AC→Batt", "0.0W"):
+            self.assertNotIn(label, frame)
+        self.assertRegex(frame, "[⠁-⣿]")
+
+    def test_desktop_retains_ioreg_readings_and_prefers_total_dc_input(self) -> None:
+        with patch.object(SystemTelemetryProvider, "_read_sysctl", return_value="Mac16,10"):
+            provider = SystemTelemetryProvider()
+        raw = plistlib.dumps([{"BatteryInstalled": False, "PowerTelemetryData": {"SystemLoad": 14320}}])
+        sensors = {"PSTR": 20.0, "PDTR": 15.5, "PD0R": 8.0, "VD0R": 12.0, "ID0R": 1.29}
+        with patch("pwtop.telemetry.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=raw)), patch(
+            "pwtop.telemetry.read_power_sensors", return_value=sensors
+        ):
+            snap = provider.read_snapshot()
+        self.assertEqual(snap.effective_system_load_w, 14.32)
+        self.assertEqual(snap.effective_input_w, 15.5)
+        report = render_plain_text_report(snap)
+        self.assertIn("DC input power: 15.50 W (PDTR)", report)
+        self.assertIn("System load power: 14.32 W", report)
+        self.assertIn("12.00 V / 1.29A", report)
 
     def test_app_skips_waiting_smc_zero_cliff_in_history(self) -> None:
         """PwtopApp.poll_once() must not append fake 0W history samples during post-unplug SMC reset window."""
@@ -390,7 +452,12 @@ class TestCrossMacHardwareMatrix(unittest.TestCase):
         self.assertIn(snap.status, set(PowerStatus))
         report = render_plain_text_report(snap)
         self.assertIn("Mac model:", report)
-        _render_and_assert_widths(self, snap, sizes=((80, 24), (116, 34)))
+        if snap.status == PowerStatus.NO_BATTERY:
+            self.assertIn("Power source: AC", report)
+            self.assertIn("DC input power:", report)
+            self.assertIn("System load power:", report)
+            self.assertEqual(snap.effective_input_w is None, snap.effective_system_load_w is None)
+        _render_and_assert_widths(self, snap, history=[], sizes=((80, 24), (116, 34)))
 
         # Verify `/usr/bin/top` energy parser runs cleanly without sudo
         consumers = TopConsumersMonitor().sample_once()

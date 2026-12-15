@@ -8,9 +8,11 @@ import plistlib
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Optional
+
+from .smc import read_power_sensors
 
 
 class PowerStatus(str, Enum):
@@ -27,6 +29,7 @@ class DemoScenario(str, Enum):
     ON_BATTERY = "battery"
     FULLY_CHARGED = "full"
     NO_BATTERY = "no_battery"
+    MAC_MINI = "mac-mini"
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,33 @@ class PowerTelemetry:
     battery_power_mw: Optional[int] = None
     adapter_efficiency_loss_mw: Optional[int] = None
     usb_power_out_mw: Optional[int] = None
+    input_sensor: Optional[str] = None
+    load_sensor: Optional[str] = None
+
+    def with_desktop_sensors(self, sensors: dict[str, float]) -> PowerTelemetry:
+        """Prefer IORegistry readings, then SMC total DC input or its single rail."""
+        def reading(existing: Optional[int], key: str) -> Optional[int]:
+            if existing is not None and existing > 0:
+                return existing
+            return round(sensors[key] * 1000) if key in sensors else None
+
+        input_key = "PDTR" if "PDTR" in sensors else "PD0R"
+        power_in = reading(self.system_power_in_mw, input_key)
+        load = reading(self.system_load_mw, "PSTR")
+        voltage = reading(self.system_voltage_in_mv, "VD0R")
+        current = reading(self.system_current_in_ma, "ID0R")
+        if not power_in and voltage and current:
+            power_in = round(voltage * current / 1000)
+            input_key = "V × A"
+        return replace(
+            self,
+            system_power_in_mw=power_in,
+            system_load_mw=load,
+            system_voltage_in_mv=voltage,
+            system_current_in_ma=current,
+            input_sensor=input_key if power_in and not self.system_power_in_mw else None,
+            load_sensor="PSTR" if load and not self.system_load_mw else None,
+        )
 
     @property
     def system_power_in_w(self) -> Optional[float]:
@@ -109,6 +139,14 @@ class PowerTelemetry:
     @property
     def system_current_in_a(self) -> Optional[float]:
         return None if self.system_current_in_ma is None else self.system_current_in_ma / 1000.0
+
+    @property
+    def dc_current_text(self) -> str:
+        if self.system_current_in_a:
+            return f"{self.system_current_in_a:.2f}A"
+        if self.system_power_in_w and self.system_voltage_in_v:
+            return f"≈{self.system_power_in_w / self.system_voltage_in_v:.2f}A"
+        return "—"
 
     @property
     def system_load_w(self) -> Optional[float]:
@@ -173,12 +211,23 @@ class PowerSnapshot:
 
     @property
     def is_external_connected(self) -> bool:
-        return bool(self.battery and self.battery.external_connected is True)
+        return self.status == PowerStatus.NO_BATTERY or bool(self.battery and self.battery.external_connected is True)
+
+    @property
+    def effective_input_w(self) -> Optional[float]:
+        if not self.telemetry or not self.is_external_connected:
+            return None
+        if self.status == PowerStatus.NO_BATTERY and not self.telemetry.system_power_in_w:
+            # Without a battery, the PSU supplies the system directly. Label this approximation.
+            return self.telemetry.system_load_w or None
+        return self.telemetry.system_power_in_w
 
     @property
     def effective_system_load_w(self) -> Optional[float]:
         if self.telemetry and self.telemetry.system_load_w is not None and self.telemetry.system_load_w > 0:
             return self.telemetry.system_load_w
+        if self.status == PowerStatus.NO_BATTERY:
+            return (self.telemetry.system_power_in_w or None) if self.telemetry else None
         if not self.is_external_connected:
             if self.battery and self.battery.net_power_w is not None and self.battery.net_power_w < -0.05:
                 return abs(self.battery.net_power_w)
@@ -204,6 +253,16 @@ class TelemetrySample:
     system_load_w: float
     net_battery_power_w: float
     battery_percent: Optional[float]
+
+    @classmethod
+    def from_snapshot(cls, snap: PowerSnapshot) -> TelemetrySample:
+        return cls(
+            timestamp=snap.sample_time,
+            input_power_w=snap.effective_input_w or 0.0,
+            system_load_w=snap.effective_system_load_w or 0.0,
+            net_battery_power_w=(snap.battery.net_power_w or 0.0) if snap.battery else 0.0,
+            battery_percent=snap.battery.level_percent if snap.battery else None,
+        )
 
 
 def signed(value: Any) -> Optional[int]:
@@ -263,45 +322,7 @@ def _opt_float(value: Any) -> Optional[float]:
     return None
 
 
-def parse_battery_dict(
-    battery_dict: Optional[dict[str, Any]],
-    mac_model: str,
-    chip_name: Optional[str] = None,
-    sample_time: Optional[datetime.datetime] = None,
-) -> PowerSnapshot:
-    now = sample_time or datetime.datetime.now().astimezone()
-    if not battery_dict or battery_dict.get("BatteryInstalled") is False:
-        return PowerSnapshot(
-            sample_time=now,
-            mac_model=mac_model,
-            chip_name=chip_name,
-            status=PowerStatus.NO_BATTERY,
-            battery=None,
-            charger=None,
-            telemetry=None,
-        )
-
-    connected = battery_dict.get("ExternalConnected")
-    charging = bool(battery_dict.get("IsCharging"))
-    fully_charged = bool(battery_dict.get("FullyCharged"))
-
-    # Check ExternalConnected == False BEFORE FullyCharged: macOS keeps FullyCharged=True
-    # for ~30s after unplugging at 100%, even though the Mac is already running on battery.
-    if connected is False:
-        status = PowerStatus.ON_BATTERY
-    elif charging:
-        status = PowerStatus.CHARGING
-    elif fully_charged:
-        status = PowerStatus.FULLY_CHARGED
-    elif connected is True:
-        status = PowerStatus.EXTERNAL_NOT_CHARGING
-    else:
-        status = PowerStatus.UNKNOWN
-
-    capacity = _opt_float(battery_dict.get("CurrentCapacity"))
-    maximum = _opt_float(battery_dict.get("MaxCapacity"))
-    percent = (capacity * 100.0 / maximum) if (capacity is not None and maximum) else None
-
+def _parse_telemetry(battery_dict: dict[str, Any]) -> Optional[PowerTelemetry]:
     raw_power_out = battery_dict.get("PowerOutDetails")
     usb_out_mw: Optional[int] = None
     if isinstance(raw_power_out, list):
@@ -327,6 +348,48 @@ def parse_battery_dict(
             adapter_efficiency_loss_mw=_opt_int(raw_t.get("AdapterEfficiencyLoss")),
             usb_power_out_mw=usb_out_mw,
         )
+    return telemetry
+
+
+def parse_battery_dict(
+    battery_dict: Optional[dict[str, Any]],
+    mac_model: str,
+    chip_name: Optional[str] = None,
+    sample_time: Optional[datetime.datetime] = None,
+) -> PowerSnapshot:
+    now = sample_time or datetime.datetime.now().astimezone()
+    telemetry = _parse_telemetry(battery_dict) if battery_dict else None
+    if not battery_dict or battery_dict.get("BatteryInstalled") is False:
+        return PowerSnapshot(
+            sample_time=now,
+            mac_model=mac_model,
+            chip_name=chip_name,
+            status=PowerStatus.NO_BATTERY,
+            battery=None,
+            charger=None,
+            telemetry=telemetry,
+        )
+
+    connected = battery_dict.get("ExternalConnected")
+    charging = bool(battery_dict.get("IsCharging"))
+    fully_charged = bool(battery_dict.get("FullyCharged"))
+
+    # Check ExternalConnected == False BEFORE FullyCharged: macOS keeps FullyCharged=True
+    # for ~30s after unplugging at 100%, even though the Mac is already running on battery.
+    if connected is False:
+        status = PowerStatus.ON_BATTERY
+    elif charging:
+        status = PowerStatus.CHARGING
+    elif fully_charged:
+        status = PowerStatus.FULLY_CHARGED
+    elif connected is True:
+        status = PowerStatus.EXTERNAL_NOT_CHARGING
+    else:
+        status = PowerStatus.UNKNOWN
+
+    capacity = _opt_float(battery_dict.get("CurrentCapacity"))
+    maximum = _opt_float(battery_dict.get("MaxCapacity"))
+    percent = (capacity * 100.0 / maximum) if (capacity is not None and maximum) else None
 
     bdata = battery_dict.get("BatteryData")
     bdata = bdata if isinstance(bdata, dict) else {}
@@ -505,14 +568,31 @@ def parse_ioreg_plist(
     return parse_battery_dict(first, mac_model=mac_model, chip_name=chip_name, sample_time=sample_time)
 
 
-def render_plain_text_report(snapshot: PowerSnapshot) -> str:
+def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[PowerConsumer]] = None) -> str:
     """Renders a detailed plain-text macOS power & charger report."""
     lines: list[str] = []
     lines.append(f"Sample time: {snapshot.sample_time.astimezone().isoformat(timespec='seconds')}")
     lines.append(f"Mac model: {snapshot.mac_model}")
 
     if not snapshot.battery or not snapshot.battery.is_installed:
-        lines.append("Battery: No internal battery detected; charging information is unavailable")
+        if snapshot.chip_name:
+            lines.append(f"Processor: {snapshot.chip_name}")
+        lines.append("Power source: AC (no internal battery)")
+        t = snapshot.telemetry or PowerTelemetry()
+        src_in = t.input_sensor or ("estimated from load" if not t.system_power_in_w and t.system_load_w else None)
+        src_load = t.load_sensor or ("estimated from input" if not t.system_load_w and t.system_power_in_w else None)
+        for label, value, source in (
+            ("DC input power", snapshot.effective_input_w, src_in),
+            ("System load power", snapshot.effective_system_load_w, src_load),
+        ):
+            suffix = f" ({source})" if source else ""
+            lines.append(f"{label}: {quantity(value, 'W')}{suffix}")
+        if t.system_voltage_in_v or t.system_current_in_a:
+            lines.append(f"DC voltage / current: {quantity(t.system_voltage_in_v, 'V')} / {t.dc_current_text}")
+        if consumers:
+            lines.append("\nTop consumers (relative energy impact, CPU):")
+            for item in consumers:
+                lines.append(f"  {item.name}: {item.energy_impact:.1f}, {item.cpu_percent:.1f}%")
         return "\n".join(lines)
 
     status_map = {
@@ -597,7 +677,12 @@ class SystemTelemetryProvider:
             capture_output=True,
             timeout=10,
         )
-        return parse_ioreg_plist(res.stdout, mac_model=self.mac_model, chip_name=self.chip_name)
+        snap = parse_ioreg_plist(res.stdout, mac_model=self.mac_model, chip_name=self.chip_name)
+        if snap.status != PowerStatus.NO_BATTERY:
+            return snap
+
+        telemetry = (snap.telemetry or PowerTelemetry()).with_desktop_sensors(read_power_sensors())
+        return replace(snap, telemetry=telemetry)
 
 
 class DemoTelemetryProvider:
@@ -767,14 +852,19 @@ class DemoTelemetryProvider:
                 ),
             )
 
+        mini = scenario == DemoScenario.MAC_MINI
+        watts = 12.5 + 4.7 * w1 + 2.8 * w2 + 8.0 * max(0.0, math.sin(step * 0.42)) ** 4
+        if not mini:
+            watts = 72.0 + 6.4 * w1 + 2.9 * w2
+        sensors = {"PSTR": watts, "PD0R": watts, "VD0R": 12.1 + 0.02 * w1}
         return PowerSnapshot(
             sample_time=now,
-            mac_model="Mac14,13",
-            chip_name="Apple M2 Max",
+            mac_model="Mac16,10" if mini else "Macmini6,2",
+            chip_name="Apple M4" if mini else "Intel Core i7-8700B",
             status=PowerStatus.NO_BATTERY,
             battery=None,
             charger=None,
-            telemetry=None,
+            telemetry=PowerTelemetry().with_desktop_sensors(sensors),
         )
 
     @classmethod
@@ -789,15 +879,7 @@ class DemoTelemetryProvider:
         for idx in range(count):
             ts = now - datetime.timedelta(seconds=(count - idx) * interval_sec)
             snap = cls.make_snapshot(scenario, step=idx, timestamp=ts)
-            samples.append(
-                TelemetrySample(
-                    timestamp=ts,
-                    input_power_w=(snap.telemetry.system_power_in_w or 0.0) if snap.telemetry else 0.0,
-                    system_load_w=snap.effective_system_load_w or 0.0,
-                    net_battery_power_w=(snap.battery.net_power_w or 0.0) if snap.battery else 0.0,
-                    battery_percent=snap.battery.level_percent if snap.battery else None,
-                )
-            )
+            samples.append(TelemetrySample.from_snapshot(snap))
         return samples
 
     @staticmethod

@@ -1,0 +1,120 @@
+"""Optional, read-only AppleSMC system power sensor for desktop Macs."""
+
+from __future__ import annotations
+
+import ctypes as ct
+import math
+import struct
+from functools import lru_cache
+from typing import Optional
+
+
+class _SMCKeyData(ct.Structure):
+    # AppleSMC user client ABI. Version and power-limit fields are unused for reads.
+    _fields_ = [
+        ("key", ct.c_uint32),
+        ("version_and_limits", ct.c_uint8 * 24),
+        ("size", ct.c_uint32),
+        ("type", ct.c_uint32),
+        ("attributes", ct.c_uint8),
+        ("padding", ct.c_uint8 * 3),
+        ("result", ct.c_uint8),
+        ("status", ct.c_uint8),
+        ("command", ct.c_uint8),
+        ("data", ct.c_uint32),
+        ("payload", ct.c_uint8 * 32),
+    ]
+
+
+def _decode_sensor(kind: bytes, data: bytes) -> Optional[float]:
+    if kind == b"flt " and len(data) == 4:
+        value = struct.unpack("<f", data)[0]
+    elif kind[:2] in (b"sp", b"fp") and len(data) == 2:
+        # Fixed-point types encode integer/fraction bit counts as hex digits.
+        try:
+            integer_bits = int(kind[2:3], 16)
+            fraction_bits = int(kind[3:4], 16)
+        except ValueError:
+            return None
+        signed = kind.startswith(b"s")
+        if integer_bits + fraction_bits + int(signed) != 16:
+            return None
+        value = int.from_bytes(data, "big", signed=signed) / (1 << fraction_bits)
+    else:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _read_sensor(io: ct.CDLL, connection: ct.c_uint32, key: str) -> Optional[float]:
+    request = _SMCKeyData(key=int.from_bytes(key.encode("ascii"), "big"))
+
+    def call(command: int) -> Optional[_SMCKeyData]:
+        request.command = command
+        reply = _SMCKeyData()
+        length = ct.c_size_t(ct.sizeof(reply))
+        result = io.IOConnectCallStructMethod(
+            connection, 2, ct.byref(request), ct.sizeof(request), ct.byref(reply), ct.byref(length)
+        )
+        if result or reply.result or length.value != ct.sizeof(reply):
+            return None
+        return reply
+
+    # Selector 2 accepts SMC commands. Read key info (9) before reading bytes (5).
+    info = call(9)
+    if info is None or info.size not in (2, 4):
+        return None
+    request.size = info.size
+    reply = call(5)
+    if reply is None:
+        return None
+    return _decode_sensor(info.type.to_bytes(4, "big"), bytes(reply.payload[:info.size]))
+
+
+@lru_cache(maxsize=1)
+def _iokit() -> Optional[ct.CDLL]:
+    """Resolve the native functions once, only on a desktop live poll."""
+    try:
+        io = ct.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        io.IOServiceMatching.argtypes = [ct.c_char_p]
+        io.IOServiceMatching.restype = ct.c_void_p
+        io.IOServiceGetMatchingService.argtypes = [ct.c_uint32, ct.c_void_p]
+        io.IOServiceGetMatchingService.restype = ct.c_uint32
+        io.IOServiceOpen.argtypes = [ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.POINTER(ct.c_uint32)]
+        io.IOObjectRelease.argtypes = io.IOServiceClose.argtypes = [ct.c_uint32]
+        io.IOConnectCallStructMethod.argtypes = [
+            ct.c_uint32, ct.c_uint32, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.POINTER(ct.c_size_t)
+        ]
+        return io
+    except (OSError, AttributeError):
+        return None
+
+
+def read_power_sensors() -> dict[str, float]:
+    """Read system watts and DC input sensors when available. VMs often expose none."""
+    io = _iokit()
+    if io is None:
+        return {}
+    try:
+        task = ct.c_uint32.in_dll(ct.CDLL(None), "mach_task_self_")
+    except (OSError, ValueError):
+        return {}
+
+    service = io.IOServiceGetMatchingService(0, io.IOServiceMatching(b"AppleSMC"))
+    if not service:
+        return {}
+    connection = ct.c_uint32()
+    try:
+        if io.IOServiceOpen(service, task, 0, ct.byref(connection)):
+            return {}
+    finally:
+        io.IOObjectRelease(service)
+
+    try:
+        sensors = {}
+        for key in ("PSTR", "PDTR", "PD0R", "VD0R", "ID0R"):
+            value = _read_sensor(io, connection, key)
+            if value is not None:
+                sensors[key] = value
+        return sensors
+    finally:
+        io.IOServiceClose(connection)

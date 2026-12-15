@@ -35,6 +35,10 @@ class DashboardState:
     error_message: Optional[str] = None
     toast_message: Optional[str] = None
 
+    @property
+    def is_desktop(self) -> bool:
+        return self.snapshot is not None and self.snapshot.status == PowerStatus.NO_BATTERY
+
 
 def status_color(status: PowerStatus, theme: Theme) -> Color:
     if status in (PowerStatus.CHARGING, PowerStatus.FULLY_CHARGED):
@@ -111,8 +115,6 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
 
     if snap is None:
         canvas.put_centered(0, body_top + body_h // 2, width, s.chart_waiting, fg=theme.muted)
-    elif snap.status == PowerStatus.NO_BATTERY:
-        _draw_no_battery(canvas, 1, body_top + 1, width - 2, max(6, body_h - 2), state)
     else:
         inner_w = width - 2
         gap = 1
@@ -126,6 +128,8 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         else:
             in_h = 5
             batt_h = 6 if body_h >= 20 else 5
+        if state.is_desktop:
+            batt_h = 5
         hero_h = in_h + 1 + batt_h
         chart_h = body_h - hero_h
 
@@ -135,12 +139,15 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
 
         # --- Tier 2: Stacked Power Balance Chart + Top Power Consumers ---
         if chart_h >= 5:
-            if inner_w >= 88:
-                left_cw = int((inner_w - gap) * 0.56) if state.right_panel_mode == "top" else (inner_w - gap) // 2
+            show_top = state.is_desktop or state.right_panel_mode == "top"
+            if state.is_desktop and (snap.effective_system_load_w is None or len(state.history) < 2):
+                _draw_top_consumers_panel(canvas, 1, cur_y, inner_w, chart_h, state)
+            elif inner_w >= 88 or (state.is_desktop and inner_w >= 78):
+                left_cw = int((inner_w - gap) * 0.56) if show_top else (inner_w - gap) // 2
                 right_cw = inner_w - gap - left_cw
                 _draw_power_balance_chart(canvas, 1, cur_y, left_cw, chart_h, state)
 
-                if state.right_panel_mode == "top":
+                if show_top:
                     _draw_top_consumers_panel(canvas, 1 + left_cw + gap, cur_y, right_cw, chart_h, state)
                 else:
                     _draw_battery_waveform(canvas, 1 + left_cw + gap, cur_y, right_cw, chart_h, state)
@@ -259,16 +266,16 @@ def _draw_hero_cards(
     theme = state.theme
     s = state.strings
     snap = state.snapshot
-    assert snap is not None and snap.battery is not None
+    assert snap is not None
     b = snap.battery
     t = snap.telemetry
     c = snap.charger
 
     is_conn = snap.is_external_connected
-    in_live_w: Optional[float] = t.system_power_in_w if (is_conn and t) else None
+    in_live_w = snap.effective_input_w
     in_w = in_live_w or 0.0
     load_w = snap.effective_system_load_w
-    net_w = b.net_power_w
+    net_w = b.net_power_w if b else None
     rated_w = (c.reported_watts or 0.0) if (is_conn and c) else 0.0
     profiles = c.usb_pd_profiles if (is_conn and c) else ()
 
@@ -276,14 +283,16 @@ def _draw_hero_cards(
     in_active = is_conn and (in_w > 0.1 or in_live_w is None)
     batt_in = (net_w or 0.0) > 0.1
     batt_out = (net_w or 0.0) < -0.1
-    direct_sys = is_conn and in_w > 0.1 and (load_w or 0.0) > 0.1
+    direct_sys = state.is_desktop or (is_conn and in_w > 0.1 and (load_w or 0.0) > 0.1)
 
     # Horizontal split: Generous left stack (merged INPUT/PD + BATTERY/CAPACITY) + wiring channel + Right SYSTEM
     wire_w = max(8, min(14, int(w * 0.11)))
     avail = w - wire_w
     sys_w = max(21, min(32, int(avail * 0.28)))
     left_w = max(38, avail - sys_w)
-    if left_w + wire_w + sys_w > w:
+    if state.is_desktop:
+        left_w = avail - sys_w
+    elif left_w + wire_w + sys_w > w:
         sys_w = max(20, w - wire_w - left_w)
 
     x_left = x
@@ -295,14 +304,20 @@ def _draw_hero_cards(
     y_batt = y_bridge + 1
 
     # SYSTEM card vertically centered beside the left stack
-    sys_h = 7 if h >= 14 else 6
+    sys_h = 7 if state.is_desktop or h >= 14 else 6
     y_sys = y + max(0, (h - sys_h) // 2)
 
     # =========================================================================
     # Top-Left Unified Card: INPUT · ADAPTER · USB PD
     # =========================================================================
     in_fg = theme.accent if is_conn else theme.muted
-    if is_conn and c:
+    if state.is_desktop:
+        in_title = "INPUT · AC" if s.lang == "en" else "电源输入 · 交流"
+        in_right = t.input_sensor if t else None
+        if t and not t.system_power_in_w and in_live_w:
+            in_right = "≈ SYSTEM" if s.lang == "en" else "≈ 整机负载"
+        in_right_fg = theme.accent
+    elif is_conn and c:
         in_title = ("INPUT · USB PD" if profiles else "INPUT · ADAPTER") if s.lang == "en" else ("电源输入 · USB PD" if profiles else "电源输入 · 适配器")
         max_right_w = max(12, left_w - text_width(in_title) - 11)
         if c.display_name:
@@ -347,7 +362,9 @@ def _draw_hero_cards(
     inner_iw = max(10, left_w - 4)
     inner_ih = max(3, in_h - 2)
 
-    if not is_conn or not c:
+    if state.is_desktop:
+        _draw_desktop_input(canvas, inner_ix, y_in + 1, inner_iw, inner_ih, state)
+    elif not is_conn or not c:
         in_num = _fmt_big_watts(0.0, inner_iw, signed_plus=False)
         canvas.draw_big_value(inner_ix, y_in + 1, inner_iw, in_num, unit="W", fg=theme.muted, unit_fg=theme.border)
         if inner_ih >= 4:
@@ -450,12 +467,128 @@ def _draw_hero_cards(
         canvas.put_char(vx, y_bridge, "▼" if pulse_down else "┃", fg=theme.good, bold=True)
         chg_lbl = f" CHG +{net_w:.1f}W" if (s.lang == "en" and net_w) else (f" 充入 +{net_w:.1f}W" if net_w else " CHG")
         canvas.put_text(vx + 1, y_bridge, chg_lbl, fg=theme.good, bold=True, max_width=max(0, x_left + left_w - vx - 2))
-    else:
+    elif b:
         canvas.put_char(vx, y_bridge, "┆", fg=theme.border, dim=True)
 
     # =========================================================================
     # Bottom-Left Unified Card: BATTERY (% │ ±W + HP + V/A + CUR/MAX/DSN)
     # =========================================================================
+    _draw_battery_card(canvas, x_left, y_batt, left_w, batt_h, state)
+
+    # =========================================================================
+    # Right Card: SYSTEM LOAD WATTS
+    # =========================================================================
+    avg_load = (sum(pt.system_load_w for pt in state.history) / len(state.history)) if state.history else None
+    peak_load = max((pt.system_load_w for pt in state.history), default=0.0)
+    sys_right = f"~{avg_load:.0f}W" if avg_load is not None else None
+    if state.is_desktop and t:
+        sys_right = t.load_sensor
+        if not t.system_load_w and load_w:
+            sys_right = "≈ INPUT" if s.lang == "en" else "≈ 输入"
+    canvas.draw_box(
+        x_sys,
+        y_sys,
+        sys_w,
+        sys_h,
+        border_fg=theme.load_dim if (load_w or 0.0) > 0.1 else theme.border,
+        title="SYSTEM" if s.lang == "en" else "整机负载",
+        title_fg=theme.load,
+        right_label=sys_right,
+        right_fg=theme.muted,
+        rounded=True,
+    )
+    load_num = _fmt_big_watts(load_w, sys_w - 4, signed_plus=False)
+    load_fg = theme.muted if load_w is None else theme.load
+    canvas.draw_big_value(x_sys + 2, y_sys + 1, sys_w - 4, load_num, unit="W", fg=load_fg, unit_fg=theme.muted)
+
+    if state.is_desktop and load_w is None:
+        sys_frac = 0.0
+        sys_sub = s.not_available
+    elif snap.is_waiting_smc:
+        sys_frac = 0.0
+        sys_sub = "Waiting SMC…" if s.lang == "en" else "等待 SMC 采样…"
+    elif is_conn and rated_w > 0 and load_w is not None:
+        sys_frac = min(1.0, load_w / rated_w)
+        sys_sub = f"{int(round(load_w / rated_w * 100))}% of {rated_w:.0f}W"
+    elif avg_load is not None and load_w is not None:
+        sys_frac = min(1.0, load_w / max(peak_load, 40.0))
+        sys_sub = f"{s.chart_avg.lower()} {avg_load:.1f}W"
+    else:
+        sys_frac = 0.0
+        sys_sub = snap.mac_model
+
+    if sys_h >= 7:
+        canvas.draw_hbar_gradient(x_sys + 2, y_sys + 4, sys_w - 4, sys_frac, start_fg=theme.load_dim, end_fg=theme.load, track_fg=theme.track)
+        canvas.put_centered(x_sys + 2, y_sys + 5, sys_w - 4, sys_sub, fg=theme.muted)
+    else:
+        canvas.put_centered(x_sys + 2, y_sys + 4, sys_w - 4, sys_sub, fg=theme.muted)
+
+    # =========================================================================
+    # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
+    # =========================================================================
+    y_in_out = y_in + in_h // 2
+    y_sys_in_top = y_sys + (2 if sys_h >= 7 else 1)
+    if direct_sys:
+        canvas.put_char(x_left + left_w - 1, y_in_out, "├", fg=theme.accent, bold=True)
+    _draw_stepped_pipe(
+        canvas,
+        x_wire,
+        x_sys - 1,
+        y_from=y_in_out,
+        y_to=y_sys_in_top,
+        active=direct_sys,
+        color=theme.accent,
+        dim_color=theme.border,
+        frame=state.anim_frame,
+        paused=state.paused,
+        label=("IN" if s.lang == "en" else "直供") if wire_w >= 10 else "",
+    )
+
+    if state.is_desktop:
+        return
+
+    y_batt_out = y_batt + batt_h // 2
+    y_sys_in_bot = y_sys + sys_h - (3 if sys_h >= 7 else 2)
+    if batt_out:
+        canvas.put_char(x_left + left_w - 1, y_batt_out, "├", fg=theme.warn, bold=True)
+    _draw_stepped_pipe(
+        canvas,
+        x_wire,
+        x_sys - 1,
+        y_from=y_batt_out,
+        y_to=y_sys_in_bot,
+        active=batt_out,
+        color=theme.warn,
+        dim_color=theme.border,
+        frame=state.anim_frame,
+        paused=state.paused,
+        label=("PWR" if s.lang == "en" else "供电") if wire_w >= 10 else "",
+    )
+
+
+def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, batt_h: int, state: DashboardState) -> None:
+    theme, s = state.theme, state.strings
+    snap = state.snapshot
+    assert snap is not None
+    b = snap.battery
+    if b is None:
+        canvas.draw_box(x_left, y_batt, left_w, batt_h, border_fg=theme.border,
+                        title="BATTERY" if s.lang == "en" else "电池", title_fg=theme.muted)
+        label = s.no_battery_title
+        mid = y_batt + batt_h // 2
+        if left_w >= text_width(label) + 16:
+            start = x_left + (left_w - text_width(label) - 12) // 2
+            for row, line in enumerate(("╭───────╮", "│   ×   ├╴", "╰───────╯"), mid - 1):
+                canvas.put_text(start, row, line, fg=theme.border)
+            canvas.put_text(start + 12, mid, label, fg=theme.muted)
+        else:
+            canvas.put_centered(x_left + 1, mid, left_w - 2, label, fg=theme.muted)
+        return
+
+    vx = x_left + left_w // 2
+    net_w = b.net_power_w
+    batt_in = (net_w or 0.0) > 0.1
+    batt_out = (net_w or 0.0) < -0.1
     pct = b.level_percent
     frac = max(0.0, min(1.0, (pct or 0.0) / 100.0))
     _c_start, c_end = level_colors(pct, snap.status, theme)
@@ -584,86 +717,6 @@ def _draw_hero_cards(
         ]
         _draw_capacity_pillars(canvas, cap_x, y_batt + 1, cap_w, inner_bh, bars, b.design_capacity_mah, theme)
 
-    # =========================================================================
-    # Right Card: SYSTEM LOAD WATTS
-    # =========================================================================
-    avg_load = (sum(pt.system_load_w for pt in state.history) / len(state.history)) if state.history else None
-    peak_load = max((pt.system_load_w for pt in state.history), default=0.0)
-    sys_right = f"~{avg_load:.0f}W" if avg_load is not None else None
-    canvas.draw_box(
-        x_sys,
-        y_sys,
-        sys_w,
-        sys_h,
-        border_fg=theme.load_dim if (load_w or 0.0) > 0.1 else theme.border,
-        title="SYSTEM" if s.lang == "en" else "整机负载",
-        title_fg=theme.load,
-        right_label=sys_right,
-        right_fg=theme.muted,
-        rounded=True,
-    )
-    load_num = _fmt_big_watts(load_w, sys_w - 4, signed_plus=False)
-    load_fg = theme.muted if load_w is None else theme.load
-    canvas.draw_big_value(x_sys + 2, y_sys + 1, sys_w - 4, load_num, unit="W", fg=load_fg, unit_fg=theme.muted)
-
-    if snap.is_waiting_smc:
-        sys_frac = 0.0
-        sys_sub = "Waiting SMC…" if s.lang == "en" else "等待 SMC 采样…"
-    elif is_conn and rated_w > 0 and load_w is not None:
-        sys_frac = min(1.0, load_w / rated_w)
-        sys_sub = f"{int(round(load_w / rated_w * 100))}% of {rated_w:.0f}W"
-    elif avg_load is not None and load_w is not None:
-        sys_frac = min(1.0, load_w / max(peak_load, 40.0))
-        sys_sub = f"avg {avg_load:.1f}W"
-    else:
-        sys_frac = 0.0
-        sys_sub = snap.mac_model
-
-    if sys_h >= 7:
-        canvas.draw_hbar_gradient(x_sys + 2, y_sys + 4, sys_w - 4, sys_frac, start_fg=theme.load_dim, end_fg=theme.load, track_fg=theme.track)
-        canvas.put_centered(x_sys + 2, y_sys + 5, sys_w - 4, sys_sub, fg=theme.muted)
-    else:
-        canvas.put_centered(x_sys + 2, y_sys + 4, sys_w - 4, sys_sub, fg=theme.muted)
-
-    # =========================================================================
-    # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
-    # =========================================================================
-    y_in_out = y_in + in_h // 2
-    y_sys_in_top = y_sys + (2 if sys_h >= 7 else 1)
-    if direct_sys:
-        canvas.put_char(x_left + left_w - 1, y_in_out, "├", fg=theme.accent, bold=True)
-    _draw_stepped_pipe(
-        canvas,
-        x_wire,
-        x_sys - 1,
-        y_from=y_in_out,
-        y_to=y_sys_in_top,
-        active=direct_sys,
-        color=theme.accent,
-        dim_color=theme.border,
-        frame=state.anim_frame,
-        paused=state.paused,
-        label=("IN" if s.lang == "en" else "直供") if wire_w >= 10 else "",
-    )
-
-    y_batt_out = y_batt + batt_h // 2
-    y_sys_in_bot = y_sys + sys_h - (3 if sys_h >= 7 else 2)
-    if batt_out:
-        canvas.put_char(x_left + left_w - 1, y_batt_out, "├", fg=theme.warn, bold=True)
-    _draw_stepped_pipe(
-        canvas,
-        x_wire,
-        x_sys - 1,
-        y_from=y_batt_out,
-        y_to=y_sys_in_bot,
-        active=batt_out,
-        color=theme.warn,
-        dim_color=theme.border,
-        frame=state.anim_frame,
-        paused=state.paused,
-        label=("PWR" if s.lang == "en" else "供电") if wire_w >= 10 else "",
-    )
-
 
 def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState) -> None:
     """Graphical horizontal bar chart of top power consumers (apps + Display + USB-C PowerOut)."""
@@ -673,6 +726,8 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
 
     load_w = snap.effective_system_load_w if snap else None
     right_lbl = f"~{load_w:.1f}W" if (load_w is not None and load_w > 0) else None
+    if state.is_desktop and load_w is None:
+        right_lbl = s.energy_impact
     title = "TOP CONSUMERS" if s.lang == "en" else "耗电排行"
 
     canvas.draw_box(
@@ -841,12 +896,15 @@ def _draw_power_balance_chart(canvas: Canvas, x: int, y: int, w: int, h: int, st
 
     mode = state.chart_mode
     show_load_line = mode in ("all", "load")
-    show_ac_sys = mode in ("all", "load", "input")
+    show_ac_sys = mode in ("all", "input") if state.is_desktop else mode in ("all", "load", "input")
     show_ac_batt = mode in ("all", "input", "battery")
     show_batt_sys = mode in ("all", "load", "battery")
 
     # Compute stacked totals & Sys Load for Y scale
-    decomposed = [_decompose_power_bands(pt) for pt in samples]
+    if state.is_desktop:
+        decomposed = [(pt.input_power_w, 0.0, 0.0) for pt in samples]
+    else:
+        decomposed = [_decompose_power_bands(pt) for pt in samples]
     totals = [
         max(
             (a_s if show_ac_sys else 0.0) + (a_b if show_ac_batt else 0.0) + (b_s if show_batt_sys else 0.0),
@@ -974,6 +1032,9 @@ def _draw_power_balance_chart(canvas: Canvas, x: int, y: int, w: int, h: int, st
         (f"  {l2}", theme.good if show_ac_batt else theme.track, show_ac_batt),
         (f"  {l3}", theme.warn if show_batt_sys else theme.track, show_batt_sys),
     ]
+    if state.is_desktop:
+        label = "Input" if s.lang == "en" else "输入"
+        leg_items = [leg_items[0], (f"  ■ {label}", theme.accent if show_ac_sys else theme.track, show_ac_sys)]
     leg_w = sum(text_width(t) for t, _, _ in leg_items)
     lx = plot_x + (plot_w - leg_w) // 2
     if lx > plot_x + 9 and lx + leg_w < plot_x + plot_w - 9:
@@ -1161,15 +1222,46 @@ def _draw_labeled_gauge(
     canvas.put_right(x, y, w, value_text, fg=theme.text, bold=True)
 
 
-def _draw_no_battery(canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState) -> None:
-    theme = state.theme
-    s = state.strings
+def _draw_desktop_input(canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState) -> None:
+    """Desktop power supply, with DC readings and input history instead of negotiated PD limits."""
     snap = state.snapshot
     assert snap is not None
-    canvas.draw_box(x, y, w, h, border_fg=theme.border, title=snap.mac_model, title_fg=theme.muted, rounded=True)
-    mid = y + h // 2
-    canvas.put_centered(x + 2, mid - 1, w - 4, s.no_battery_title, fg=theme.warn, bold=True)
-    canvas.put_centered(x + 2, mid + 1, w - 4, s.no_battery_desc, fg=theme.muted)
+    theme, s = state.theme, state.strings
+    watts = snap.effective_input_w
+    t = snap.telemetry
+    voltage = t.system_voltage_in_v if t else None
+    current = t.system_current_in_a if t else None
+    show_va = bool(voltage or current) and w >= 34
+    show_stats = bool(state.history and watts) and w >= (58 if show_va else 40)
+    watt_w = min(22, w // 2) if show_va or show_stats else w
+    canvas.draw_big_value(x, y, watt_w, _fmt_big_watts(watts, watt_w), unit="W",
+                          fg=theme.accent if watts else theme.muted, unit_fg=theme.muted)
+    if h >= 4:
+        label = f"{watts:.2f}W" if watts else s.not_available
+        canvas.put_centered(x, y + 3, watt_w, label, fg=theme.muted)
+
+    divider = x + watt_w + 1
+    if show_va and t:
+        va_w = 14 if show_stats else x + w - divider - 2
+        for row in range(h):
+            canvas.put_char(divider, y + row, "│", fg=theme.border)
+        readings = (("V", f"{voltage:.2f}V" if voltage else "—"), ("A", t.dc_current_text))
+        for row, (unit, value) in enumerate(readings, y):
+            canvas.put_text(divider + 2, row, unit, fg=theme.muted, bold=True)
+            canvas.put_right(divider + 2, row, va_w, value, fg=theme.text, bold=True)
+        canvas.put_text(divider + 2, y + h - 1, "DC IN" if s.lang == "en" else "直流输入", fg=theme.muted)
+        divider += va_w + 3
+
+    if show_stats:
+        for row in range(h):
+            canvas.put_char(divider, y + row, "│", fg=theme.border)
+        values = [pt.input_power_w for pt in state.history]
+        peak = max(values)
+        rows = [("Min" if s.lang == "en" else "最低", min(values)),
+                (s.chart_avg, sum(values) / len(values)), (s.chart_peak, peak)]
+        for row, (label, value) in enumerate(rows, y):
+            _draw_labeled_gauge(canvas, divider + 2, row, x + w - divider - 2, label, value / max(peak, 0.01),
+                                f"{value:5.1f}W", theme.accent_dim, theme.accent, theme)
 
 
 def _draw_footer(canvas: Canvas, width: int, height: int, state: DashboardState) -> None:
@@ -1192,6 +1284,8 @@ def _draw_footer(canvas: Canvas, width: int, height: int, state: DashboardState)
         ("l", "lang" if s.lang == "en" else "中/EN"),
         ("?", "help" if s.lang == "en" else "帮助"),
     ]
+    if state.is_desktop:
+        keys = [(key, label) for key, label in keys if key != "v" and (key != "g" or state.history)]
     if state.is_demo:
         keys.insert(1, ("d", "demo" if s.lang == "en" else "演示"))
 
@@ -1208,6 +1302,10 @@ def _draw_help_modal(canvas: Canvas, width: int, height: int, state: DashboardSt
     theme = state.theme
     s = state.strings
     rows = s.help_rows
+    if state.is_desktop:
+        graph_hint = "Cycle input and system power" if s.lang == "en" else "切换功率曲线 (全部/输入/负载)"
+        rows = [(key, graph_hint if key == "g" else desc) for key, desc in rows
+                if key != "v" and (key != "g" or state.history)]
     mw = min(width - 4, 62)
     mh = min(height - 2, len(rows) + 7)
     mx = (width - mw) // 2
@@ -1221,5 +1319,5 @@ def _draw_help_modal(canvas: Canvas, width: int, height: int, state: DashboardSt
         canvas.put_text(mx + 15, ry, desc, fg=theme.text, max_width=mw - 18)
 
     if mh >= len(rows) + 6:
-        canvas.put_text(mx + 3, my + mh - 3, s.disclaimer, fg=theme.muted, dim=True, max_width=mw - 6)
+        canvas.put_text(mx + 3, my + mh - 3, s.desktop_disclaimer if state.is_desktop else s.disclaimer, fg=theme.muted, dim=True, max_width=mw - 6)
     canvas.put_centered(mx + 2, my + mh - 2, mw - 4, s.help_close, fg=theme.muted)
