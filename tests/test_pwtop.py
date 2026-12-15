@@ -397,7 +397,7 @@ class TestCanvasAndDashboard(unittest.TestCase):
         self.assertTrue(ord(c.grid[0][0].ch) >= 0x2801)
 
     def test_dashboard_exact_row_widths_across_sizes_languages_and_themes(self) -> None:
-        for width, height in ((80, 24), (112, 34), (140, 40), (48, 16)):
+        for width, height in ((80, 24), (112, 34), (140, 40), (254, 34), (48, 16)):
             for lang in ("zh", "en"):
                 for scenario in DemoScenario:
                     for theme in (THEMES[0], THEMES[-1]):
@@ -423,6 +423,63 @@ class TestCanvasAndDashboard(unittest.TestCase):
                                 width,
                                 f"Width mismatch at row {row_idx} for {width}x{height} {lang} {scenario}",
                             )
+
+    def test_wide_layout_gives_most_extra_columns_to_power_flow(self) -> None:
+        snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FULLY_CHARGED)
+        state = DashboardState(snap, [], THEMES[0], Strings("en"))
+        gaps = []
+        for width in (130, 180, 254, 320):
+            frame = render_dashboard(width, 34, state).render_ansi(truecolor=False, full_screen=False)
+            rows = frame.splitlines()
+            system = next(row for row in rows if " SYSTEM " in row)
+            gaps.append(system.rindex("╭") - rows[1].index("╮") - 1)
+            self.assertEqual(rows[1].index("╭"), width - len(system.rstrip()))
+            self.assertNotIn("▼", frame)
+            self.assertEqual(frame.count("▶"), 1)
+            if width >= 180:
+                self.assertIn("DIRECT  22.4W", frame)
+        self.assertGreater(gaps[1] - gaps[0], (180 - 130) // 2)
+        self.assertGreater(gaps[2] - gaps[1], (254 - 180) // 2)
+
+    def test_charging_path_retains_arrow_and_chart_across_heights(self) -> None:
+        snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
+        state = DashboardState(snap, [], THEMES[0], Strings("en"))
+        for width, height, gap in ((80, 18, 1), (80, 24, 2), (254, 34, 3)):
+            for phase in range(gap + 1):
+                state.anim_frame = phase
+                frame = render_dashboard(width, height, state).render_ansi(truecolor=False, full_screen=False)
+                rows = frame.splitlines()
+                top = next(i for i, row in enumerate(rows) if "┬" in row)
+                col = rows[top].index("┬")
+                self.assertEqual(rows[top + gap + 1][col], "▼")
+                for offset in range(gap):
+                    self.assertEqual(rows[top + offset + 1][col], "●" if phase == offset else "┃")
+                self.assertIn("CHG +40.7W", rows[top + 1 + gap // 2])
+                self.assertIn("POWER BALANCE", frame)
+
+    def test_wide_flow_labels_distinguish_simultaneous_sources(self) -> None:
+        snap = parse_battery_dict({
+            "ExternalConnected": True,
+            "PowerTelemetryData": {"SystemLoad": 64000, "SystemPowerIn": 29500, "BatteryPower": -34500},
+        }, mac_model="Mac")
+        for lang, direct, battery in (("en", "DIRECT", "BATTERY"), ("zh", "直供", "供电")):
+            state = DashboardState(snap, [], THEMES[0], Strings(lang))
+            frame = render_dashboard(254, 34, state).render_ansi(truecolor=False, full_screen=False)
+            self.assertIn(f"{direct}  29.5W", frame)
+            self.assertIn(f"{battery}  34.5W", frame)
+            self.assertEqual(frame.count("▶"), 2)
+            self.assertNotIn("▼", frame)
+
+    def test_wide_desktop_omits_charging_and_unmeasured_watts(self) -> None:
+        snap = parse_battery_dict({
+            "BatteryInstalled": False, "PowerTelemetryData": {"SystemLoad": 12500},
+        }, mac_model="Mac16,10")
+        state = DashboardState(snap, [], THEMES[0], Strings("en"))
+        frame = render_dashboard(254, 34, state).render_ansi(truecolor=False, full_screen=False)
+        self.assertIn("DIRECT", frame)
+        self.assertNotIn("DIRECT  12.5W", frame)
+        self.assertIn("No internal battery", frame)
+        self.assertNotIn("▼", frame)
 
     def test_keyboard_interactions(self) -> None:
         provider = DemoTelemetryProvider(DemoScenario.FAST_CHARGING, initial_step=58)

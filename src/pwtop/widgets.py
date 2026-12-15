@@ -133,11 +133,15 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
             batt_h = 6 if body_h >= 20 else 5
         if state.is_desktop:
             batt_h = 5
-        hero_h = in_h + 1 + batt_h
+        # Extend the charging path only when there is room above the charts.
+        bridge_h = 1 if state.is_desktop else max(1, min(3, body_h - 20))
+        hero_h = in_h + bridge_h + batt_h
         chart_h = body_h - hero_h
 
         # --- Tier 1: Unified Power Topology (INPUT/PD + BATTERY/CAPACITY -> SYSTEM) ---
-        _draw_hero_cards(canvas, 1, body_top, inner_w, hero_h, in_h, batt_h, state)
+        # Center the circuit once the connecting paths reach about 100 columns.
+        hero_w = min(inner_w, 268)
+        _draw_hero_cards(canvas, (width - hero_w) // 2, body_top, hero_w, hero_h, in_h, batt_h, state)
         cur_y = body_top + hero_h
 
         # --- Tier 2: Stacked Power Balance Chart + Top Power Consumers ---
@@ -203,6 +207,7 @@ def _draw_stepped_pipe(
     frame: int,
     paused: bool,
     label: str = "",
+    watts: Optional[float] = None,
 ) -> None:
     """Draws an animated stepped S-pipe from (x_start, y_from) to (x_end, y_to) pointing right into SYSTEM."""
     if x_end <= x_start + 2:
@@ -237,20 +242,24 @@ def _draw_stepped_pipe(
 
     if not active:
         for px, py, ch in path:
-            canvas.put_char(px, py, ch, fg=dim_color, dim=True)
+            canvas.put_char(px, py, ch, fg=dim_color)
         return
 
-    stride = 6
+    # Keep a few moving dots on long runs without obscuring the elbows.
+    stride = max(6, len(path) // 4)
     phase = 0 if paused else (frame % stride)
     for idx, (px, py, ch) in enumerate(path):
-        is_arrow = idx == len(path) - 1
-        is_pulse = (not paused) and (not is_arrow) and ((idx - phase) % stride == 0)
+        is_pulse = not paused and ch in ("━", "┃") and (idx - phase) % stride == 0
         canvas.put_char(px, py, "●" if is_pulse else ch, fg=color, bold=True)
 
     # Optional crisp flow label placed neatly above/below the second horizontal run
     if label:
         seg2_w = x_end - mid_x
         lbl_y = (y_to - 1) if y_from < y_to else (y_to + 1)
+        if watts is not None and watts > 0.1:
+            detail = f"{label}  {watts:.1f}W"
+            if text_width(detail) + 2 <= seg2_w:
+                label = detail
         if seg2_w >= text_width(label) + 1:
             canvas.put_centered(mid_x + 1, lbl_y, seg2_w, label, fg=color, bold=True)
 
@@ -333,18 +342,21 @@ def _draw_hero_cards(
 
     # On older Intel MacBooks without PowerTelemetryData, in_live_w is None even while plugged in
     in_active = is_conn and (in_w > 0.1 or in_live_w is None)
-    batt_in = (net_w or 0.0) > 0.1
     batt_out = (net_w or 0.0) < -0.1
     direct_sys = state.is_desktop or (is_conn and in_w > 0.1 and (load_w or 0.0) > 0.1)
 
-    # Horizontal split: Generous left stack (merged INPUT/PD + BATTERY/CAPACITY) + wiring channel + Right SYSTEM
-    wire_w = max(8, min(14, int(w * 0.11)))
-    avail = w - wire_w
-    sys_w = max(21, min(32, int(avail * 0.28)))
-    left_w = max(38, avail - sys_w)
-    if state.is_desktop:
-        left_w = avail - sys_w
-    elif left_w + wire_w + sys_w > w:
+    # Past 128 columns give three fifths of the extra space to the paths,
+    # then split the remaining columns between the two sides.
+    base_w = min(w, 128)
+    wire_w = max(8, int(base_w * 0.11))
+    sys_w = max(21, int((base_w - wire_w) * 0.28))
+    extra = w - base_w
+    extra_wire = extra * 3 // 5
+    wire_w += extra_wire
+    sys_w += (extra - extra_wire) // 2
+    left_w = w - wire_w - sys_w
+    if not state.is_desktop and left_w < 38:
+        left_w = 38
         sys_w = max(20, w - wire_w - left_w)
 
     x_left = x
@@ -353,7 +365,7 @@ def _draw_hero_cards(
 
     y_in = y
     y_bridge = y_in + in_h
-    y_batt = y_bridge + 1
+    y_batt = y + h - batt_h
 
     # SYSTEM card vertically centered beside the left stack
     meter_h = 7 if state.is_desktop or h >= 14 else 6
@@ -515,14 +527,18 @@ def _draw_hero_cards(
     # Vertical Connector: INPUT ──▼──▶ BATTERY
     # =========================================================================
     vx = x_left + left_w // 2
-    if batt_in:
+    if net_w is not None and net_w > 0.1:
         canvas.put_char(vx, y_in + in_h - 1, "┬", fg=theme.good, bold=True)
-        pulse_down = (not state.paused) and (state.anim_frame % 2 == 0)
-        canvas.put_char(vx, y_bridge, "▼" if pulse_down else "┃", fg=theme.good, bold=True)
-        chg_lbl = f" CHG +{net_w:.1f}W" if (s.lang == "en" and net_w) else (f" 充入 +{net_w:.1f}W" if net_w else " CHG")
-        canvas.put_text(vx + 1, y_bridge, chg_lbl, fg=theme.good, bold=True, max_width=max(0, x_left + left_w - vx - 2))
+        bridge_h = y_batt - y_bridge
+        for i in range(bridge_h):
+            pulse = not state.paused and state.anim_frame % (bridge_h + 1) == i
+            canvas.put_char(vx, y_bridge + i, "●" if pulse else "┃", fg=theme.good, bold=True)
+        chg_lbl = f"CHG +{net_w:.1f}W" if s.lang == "en" else f"充入 +{net_w:.1f}W"
+        canvas.put_text(vx + 2, y_bridge + bridge_h // 2, chg_lbl, fg=theme.good, bold=True,
+                        max_width=x_left + left_w - vx - 2)
     elif b:
-        canvas.put_char(vx, y_bridge, "┆", fg=theme.border, dim=True)
+        for row in range(y_bridge, y_batt):
+            canvas.put_char(vx, row, "┆", fg=theme.muted)
 
     # =========================================================================
     # Bottom-Left Unified Card: BATTERY (% │ ±W + HP + V/A + CUR/MAX/DSN)
@@ -600,8 +616,10 @@ def _draw_hero_cards(
     # =========================================================================
     # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
     # =========================================================================
-    y_in_out = y_in + in_h // 2
-    y_sys_in_top = y_sys + (2 if meter_h >= 7 else 1)
+    y_in_out = y_in + (in_h - 1) // 2
+    y_sys_in_top = y_sys + sys_h // 3
+    # Match the power balance chart without copying a missing meter's fallback.
+    direct_w = min(t.system_power_in_w or 0.0, t.system_load_w or 0.0) if t else None
     if direct_sys:
         canvas.put_char(x_left + left_w - 1, y_in_out, "├", fg=theme.accent, bold=True)
     _draw_stepped_pipe(
@@ -615,14 +633,15 @@ def _draw_hero_cards(
         dim_color=theme.border,
         frame=state.anim_frame,
         paused=state.paused,
-        label=("IN" if s.lang == "en" else "直供") if wire_w >= 10 else "",
+        label=("DIRECT" if wire_w >= 36 else "IN") if s.lang == "en" else "直供",
+        watts=direct_w,
     )
 
     if state.is_desktop:
         return
 
     y_batt_out = y_batt + batt_h // 2
-    y_sys_in_bot = y_sys + meter_h - (3 if meter_h >= 7 else 2)
+    y_sys_in_bot = y_sys + sys_h - 1 - sys_h // 3
     if batt_out:
         canvas.put_char(x_left + left_w - 1, y_batt_out, "├", fg=theme.warn, bold=True)
     _draw_stepped_pipe(
@@ -636,7 +655,8 @@ def _draw_hero_cards(
         dim_color=theme.border,
         frame=state.anim_frame,
         paused=state.paused,
-        label=("PWR" if s.lang == "en" else "供电") if wire_w >= 10 else "",
+        label=("BATTERY" if wire_w >= 36 else "PWR") if s.lang == "en" else "供电",
+        watts=abs(net_w) if net_w is not None else None,
     )
 
 
