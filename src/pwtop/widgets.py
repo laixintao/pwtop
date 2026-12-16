@@ -124,24 +124,26 @@ def _draw_plug(canvas: Canvas, x: int, y: int, w: int, color: Color, theme: Them
     canvas.put_text(x, y + 2, base, fg=shade)
 
 
-def _draw_computer(canvas: Canvas, x: int, y: int, w: int, color: Color, theme: Theme) -> None:
+def _draw_chip(canvas: Canvas, x: int, y: int, w: int, color: Color, theme: Theme) -> None:
+    shadow = theme.border if color == theme.muted else theme.load_dim
     if w == 2:
-        canvas.put_char(x, y + 1, "▗", fg=theme.accent)
-        canvas.put_char(x + 1, y + 1, "▐", fg=color)
+        canvas.put_text(x, y, "▁▁", fg=color)
+        canvas.put_text(x, y + 1, "╡╞", fg=color, bg=shadow if shadow != color else None)
+        canvas.put_text(x, y + 2, "▔▔", fg=color)
         return
 
-    # In the compact version the bezel shares the outer cells with the margins.
-    wide = w == 7
-    screen = x + (1 if wide else 0)
-    # ANSI themes can use the same color for the bezel and its shadow.
-    dark = theme.border if color in (theme.muted, theme.load_dim) else theme.load_dim
-    highlight = lerp_color(color, theme.text or (255, 255, 255), 0.3)
-    canvas.put_text(screen, y, "▄▄▄▄▄" if wide else "▗▄▄▄▖", fg=highlight)
-    canvas.put_text(screen, y + 1, "▌   ▐" if wide else "▐   ▌", fg=color, bg=dark if wide else None)
-    bars = "   " if color == theme.muted else "▂▅▃"
-    canvas.put_text(screen + 1, y + 1, bars, fg=theme.accent, bg=dark)
-    canvas.put_text(x, y + 2, "▀" * w, fg=color)
-    canvas.put_char(screen + 2, y + 2, "▀", fg=lerp_color(color, dark, 0.5))
+    # The five-column chip keeps the same square die and shortens the side pins.
+    pins = lerp_color(color, shadow, 0.3)
+    package = (
+        "╺┳┻┻┻┳╸",
+        "╺┫   ┣╸",
+        "╺┻┳┳┳┻╸",
+    )
+    for row, line in enumerate(package):
+        canvas.put_text(x, y + row, line if w == 7 else line[1:-1], fg=pins)
+    highlight = color if color == theme.muted else lerp_color(color, theme.text or (255, 255, 255), 0.45)
+    for col, ch in enumerate("▐█▌"):
+        canvas.put_char(x + w // 2 - 1 + col, y + 1, ch, fg=lerp_color(highlight, color, col / 2))
 
 
 def _draw_power_meter(
@@ -157,7 +159,7 @@ def _draw_power_meter(
         number_w = min(big_value_width(value, "W"), w - icon_w - 1)
         gap = min(2, w - icon_w - number_w)
         x += (w - icon_w - gap - number_w) // 2
-        draw_icon = _draw_computer if system else _draw_plug
+        draw_icon = _draw_chip if system else _draw_plug
         draw_icon(canvas, x, y, icon_w, color, theme)
         x += icon_w + gap
         w = number_w
@@ -427,7 +429,7 @@ def _draw_hero_cards(
     extra_wire = extra * 3 // 5
     wire_w += extra_wire
     sys_w += (extra - extra_wire) // 2
-    # Give the computer icon and a two-digit reading up to 26 columns.
+    # Give the chip icon and a two-digit reading up to 26 columns.
     # Use the connector space first on narrow screens.
     min_left = _MIN_WITH_CELLS + 4 if b and b.cell_voltages_mv else _MIN_METERS_W + 4
     extra_sys = max(0, min(26, w - min_left - 4) - sys_w)
