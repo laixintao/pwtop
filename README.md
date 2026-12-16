@@ -17,7 +17,7 @@ Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powe
   - **System power** shows CPU and GPU watts below the whole-Mac reading when the counters are available. The component values are averages over the sampling interval.
   - **Battery** shows charge, remaining and full capacity in mAh, health, cycle count, net power, voltage and current. Supported batteries also show pack temperature, individual series cell voltages and the difference between the highest and lowest cell voltages (`ΔV`).
   - **Animated power flow** shows charging in green, direct supply in cyan and battery discharge in amber. Wide terminals give the paths more room and show watts beside the active lines when readings are available. Dashed lines indicate inactive paths.
-- **Power history (`POWER BALANCE`)** shows separate lines for input, system load and, on MacBooks, net battery power. Read across a row to follow a trend or down a column to compare the same sample. Each row shows its latest watts and uses its own scale. Positive battery power means charging, negative means discharging.
+- **Power history (`POWER BALANCE`)** plots input, system load and net battery power on the same watt scale. The highlighted `0W` line separates charging above it from discharging below it. Use `←` and `→` to replay samples and `+` and `-` to zoom.
 - **Live Top Power Consumers (`TOP CONSUMERS`)**: Graphical horizontal bar chart aggregating `WindowServer`, Chrome/Zoom/VS Code helpers, and USB-C PowerOut (press `v` to toggle with `BATTERY FLOW`).
 - **Native Transparency & Bilingual UI**: Transparent terminal background across 4 themes (`vivid`, `light`, `mono`, `ansi`), English default with live `EN / 中文` toggle (`l`), one-key plain-text report copy (`c` via `pbcopy`), and zero third-party runtime dependencies.
 
@@ -72,6 +72,24 @@ pwtop --once
 pwtop --plain
 ```
 
+### Reading power history
+
+The chart starts empty and shows two minutes by default. Each sample arrives
+at `0s` on the right. Earlier readings move left according to elapsed time.
+Changing the polling rate keeps the same time scale. The static
+`--demo --once` preview includes simulated history.
+
+On a MacBook, the percentages and colored bar describe the sample at the
+right edge. While charging, they show how much of the measured input goes
+to system load and to the battery. While discharging, they show how much
+power each source supplies. `Δ` is input minus load minus signed battery
+power. It can include conversion losses and differences in sensor timing.
+
+Press `←` to review an earlier sample. The chart marks the selected time
+with `REPLAY` and keeps it at `0s`. The meters and process list stay live.
+Press `→` to step forward or `0` to jump to the latest reading. The session
+keeps up to 1,201 samples in memory.
+
 ### Desktop power readings
 
 Run `pwtop` on a desktop Mac for live data. When macOS reports no internal battery,
@@ -119,7 +137,9 @@ codes. pwtop leaves undocumented bits in their raw form.
 | `r` | Force immediate refresh |
 | `Space` / `p` | Pause / resume live polling |
 | `1` / `2` / `5` | Set refresh interval (`1s` / `2s` / `5s`) |
-| `+` / `-` | Increase / decrease refresh interval |
+| `←` / `→` | Step back / forward one sample. Reaching the latest sample resumes live scrolling. |
+| `0` / `End` | Return to the latest sample |
+| `+` / `-` | Zoom in / out on the time axis (15, 30, 60, 120, 300 or 600 seconds) |
 | `g` | Show all power traces or expand one (`Input` / `Load`, plus `Battery` on MacBooks) |
 | `v` | On MacBooks at 90 columns or wider, replace `Top Consumers` with a larger battery chart. In `Battery` mode the chart expands to full width. |
 | `c` | Copy plain-text report to clipboard (`pbcopy`) |

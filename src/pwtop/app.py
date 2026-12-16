@@ -30,9 +30,10 @@ from .telemetry import (
     render_plain_text_report,
 )
 from .themes import THEMES, Theme, theme_by_name
-from .widgets import DashboardState, render_dashboard
+from .widgets import DEFAULT_WINDOW_SEC, DashboardState, render_dashboard
 
 _CHART_MODES = ("all", "input", "load", "battery")
+_WINDOWS_SEC = (15, 30, 60, DEFAULT_WINDOW_SEC, 300, 600)
 _DEMO_SCENARIOS = tuple(DemoScenario)
 
 
@@ -78,6 +79,9 @@ class PwtopApp:
         self.is_demo = is_demo
         self.paused = False
         self.chart_mode_index = 0
+        self.window_sec = DEFAULT_WINDOW_SEC
+        self.replay_index: Optional[int] = None  # None follows the latest sample
+        self._escape = ""
         self.right_panel_mode = "top"  # "top" | "battery_wave"
         self.anim_frame = 0
         self.show_help = False
@@ -87,7 +91,8 @@ class PwtopApp:
         self.snapshot: Optional[PowerSnapshot] = None
         self.history: list[TelemetrySample] = []
         self.top_consumers: list[PowerConsumer] = []
-        self.max_history = 180
+        # Keep the entire widest window even at the fastest polling rate (0.5s).
+        self.max_history = 2 * _WINDOWS_SEC[-1] + 1
         self._resized = False
         self._running = True
         self._top_monitor: Optional[TopConsumersMonitor] = None if is_demo else TopConsumersMonitor(refresh_sec=3.0)
@@ -120,6 +125,7 @@ class PwtopApp:
             if self.snapshot and self.is_desktop != (snap.status == PowerStatus.NO_BATTERY):
                 if not self.is_demo:
                     self.history.clear()
+                self.replay_index = None
                 self.chart_mode_index = 0
                 self.right_panel_mode = "top"
             self.snapshot = snap
@@ -127,7 +133,10 @@ class PwtopApp:
             if not snap.is_waiting_smc and (not self.is_desktop or snap.effective_system_load_w is not None):
                 self.history.append(TelemetrySample.from_snapshot(snap))
                 if len(self.history) > self.max_history:
-                    del self.history[: len(self.history) - self.max_history]
+                    dropped = len(self.history) - self.max_history
+                    del self.history[:dropped]
+                    if self.replay_index is not None:
+                        self.replay_index = max(0, self.replay_index - dropped)
             if self.is_demo and isinstance(self.provider, DemoTelemetryProvider):
                 self.top_consumers = DemoTelemetryProvider.make_demo_consumers(step=self.provider.step)
             elif self._top_monitor is not None:
@@ -155,12 +164,30 @@ class PwtopApp:
             paused=self.paused,
             is_demo=self.is_demo,
             chart_mode=_CHART_MODES[self.chart_mode_index],
+            window_sec=self.window_sec,
+            replay_index=self.replay_index,
             right_panel_mode=self.right_panel_mode,
             anim_frame=self.anim_frame,
             show_help=self.show_help,
             error_message=self.error_message,
             toast_message=toast,
         )
+
+    def handle_input(self, text: str) -> None:
+        """Decode terminal keys, including escape sequences split across reads."""
+        for ch in text:
+            if ch == "\x1b":
+                self._escape = ch
+                continue
+            if self._escape == "\x1b" and ch not in "[O":
+                self._escape = ""
+            if self._escape:
+                self._escape += ch
+                # CSI and SS3 both end with a final byte after the prefix.
+                if len(self._escape) == 2 or (ch < "@" and len(self._escape) < 16):
+                    continue
+                ch, self._escape = self._escape, ""
+            self.handle_key(ch)
 
     def handle_key(self, ch: str) -> None:
         if self.show_help:
@@ -183,10 +210,16 @@ class PwtopApp:
         elif ch == "5":
             self.interval_sec = 5.0
             self.paused = False
-        elif ch in ("+", "="):
-            self.interval_sec = min(30.0, round(self.interval_sec + 1.0, 1))
-        elif ch in ("-", "_"):
-            self.interval_sec = max(1.0, round(self.interval_sec - 1.0, 1))
+        elif ch in ("+", "=", "-", "_"):
+            index = _WINDOWS_SEC.index(self.window_sec) + (-1 if ch in ("+", "=") else 1)
+            self.window_sec = _WINDOWS_SEC[max(0, min(index, len(_WINDOWS_SEC) - 1))]
+        elif ch in ("\x1b[D", "\x1bOD", "\x1b[C", "\x1bOC") and self.history:
+            latest = len(self.history) - 1
+            index = latest if self.replay_index is None else self.replay_index
+            index = max(0, index + (-1 if ch.endswith("D") else 1))
+            self.replay_index = index if index < latest else None
+        elif ch in ("0", "\x1b[F", "\x1bOF", "\x1b[4~"):
+            self.replay_index = None
         elif ch in ("g", "G"):
             modes = _CHART_MODES[:-1] if self.is_desktop else _CHART_MODES
             self.chart_mode_index = (self.chart_mode_index + 1) % len(modes)
@@ -206,8 +239,9 @@ class PwtopApp:
         elif ch in ("d", "D") and self.is_demo and isinstance(self.provider, DemoTelemetryProvider):
             idx = (_DEMO_SCENARIOS.index(self.provider.scenario) + 1) % len(_DEMO_SCENARIOS)
             next_sc = _DEMO_SCENARIOS[idx]
-            self.provider.set_scenario(next_sc, reset_step=58)
-            self.history = DemoTelemetryProvider.make_demo_history(next_sc, count=58, interval_sec=self.interval_sec)
+            self.provider.set_scenario(next_sc, reset_step=0)
+            self.replay_index = None
+            self.history.clear()
             self.poll_once()
         elif ch in ("?", "h", "H"):
             self.show_help = True
@@ -281,18 +315,13 @@ class PwtopApp:
                     raw = os.read(stdin_fd, 16)
                     if not raw:
                         break
-                    # Handle ESC sequences (ignore arrow keys cleanly, treat bare ESC as close help)
-                    text = raw.decode("utf-8", errors="ignore")
-                    if text == "\x1b":
-                        if self.show_help:
-                            self.show_help = False
-                            dirty = True
-                    elif text.startswith("\x1b"):
-                        pass
-                    else:
-                        for ch in text:
-                            self.handle_key(ch)
-                        dirty = True
+                    self.handle_input(raw.decode("utf-8", errors="ignore"))
+                    dirty = True
+                elif self._escape == "\x1b":
+                    # A bare Escape closes help. Give arrow keys a read to complete.
+                    self._escape = ""
+                    self.show_help = False
+                    dirty = True
 
         except KeyboardInterrupt:
             pass
@@ -390,7 +419,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.demo:
         scenario = DemoScenario(args.scenario or args.demo)
         provider: SystemTelemetryProvider | DemoTelemetryProvider = DemoTelemetryProvider(
-            scenario=scenario, initial_step=58
+            scenario=scenario, initial_step=58 if args.once else 0
         )
     else:
         provider = SystemTelemetryProvider()
@@ -401,7 +430,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         theme=theme,
         lang=lang,
         is_demo=bool(args.demo),
-        preload_demo_history=bool(args.demo),
+        preload_demo_history=bool(args.demo and args.once),
     )
 
     if args.plain:
