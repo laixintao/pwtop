@@ -15,7 +15,7 @@ Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powe
 - **Unified 2-Tier Power Topology (Zero Duplication)**:
   - **Input · USB PD (SPR + USB PD 3.1 EPR)**: Big rounded live input wattage, adapter name & negotiated wattage limit, live `V / A` load gauges, conversion loss, and ascending USB PD profile pillars (including `28V / 140W` EPR synthesis).
   - **System power** shows CPU and GPU watts below the whole-Mac reading when the counters are available. The component values are averages over the sampling interval.
-  - **Battery & Capacity Tank** shows charge, net power, health, current, voltage, cycles and capacity. Supported batteries also show pack temperature, individual series cell voltages and the difference between the highest and lowest cell voltages (`ΔV`).
+  - **Battery** shows charge, remaining and full capacity in mAh, health, cycle count, net power, voltage and current. Supported batteries also show pack temperature, individual series cell voltages and the difference between the highest and lowest cell voltages (`ΔV`).
   - **Animated power flow** shows charging in green, direct supply in cyan and battery discharge in amber. Wide terminals give the paths more room and show watts beside the active lines when readings are available. Dashed lines indicate inactive paths.
 - **Stacked Power Coverage Chart (`POWER BALANCE`)**: `2×4` Unicode Braille chart strictly above `0W` showing the `Sys Load` curve (`━ Sys`) with non-overlapping supply coverage (`■ AC`, `■ +Batt`, `■ -Batt`).
 - **Live Top Power Consumers (`TOP CONSUMERS`)**: Graphical horizontal bar chart aggregating `WindowServer`, Chrome/Zoom/VS Code helpers, and USB-C PowerOut (press `v` to toggle with `BATTERY FLOW`).

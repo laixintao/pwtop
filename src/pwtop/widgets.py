@@ -105,11 +105,14 @@ _TERMINAL = ("╭───╮", "│>_ │", "┷━━━┷")
 _PROMPT = ("  ", ">_", "  ")
 
 # Allow for a small battery and a space alongside the percentage.
+_MAX_BATTERY_BODY_W = 7
 _MIN_LEVEL_W = 6 + big_value_width("99", "%", tight=True)
 _FULL_LEVEL_W = 6 + big_value_width("100", "%", tight=True)
 _MIN_NET_W = big_value_width("-99.9", "W", tight=True)
 _MIN_VA_W = len("12.60V +3.30A")
 _MIN_METERS_W = max(_MIN_LEVEL_W + _MIN_NET_W, _FULL_LEVEL_W + _MIN_VA_W) + 3
+# Each meter gets at most the width of the full battery icon and 100%.
+_MAX_METERS_W = 2 * (_MAX_BATTERY_BODY_W + 2 + big_value_width("100", "%")) + 3
 _MIN_WITH_CELLS = _MIN_METERS_W + 3 + 9
 
 
@@ -165,7 +168,7 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         gap = 1
 
         # 2 crisp visual tiers (zero duplicated hardware cards):
-        # 1) Unified Power Topology (Left: INPUT·ADAPTER·USB PD over BATTERY·HP·CAPACITY; Right: SYSTEM)
+        # 1) Unified Power Topology (Left: INPUT·ADAPTER·USB PD over BATTERY; Right: SYSTEM)
         #    with animated vertical CHG bridge & mirrored S-pipes into SYSTEM
         # 2) Lower Half: Stacked Power Balance Chart (left) + Top Consumers Bar Chart (right, `v` toggles Battery Flow)
         in_h = 6 if body_h >= 24 else 5
@@ -175,7 +178,7 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         hero_h = in_h + bridge_h + batt_h
         chart_h = body_h - hero_h
 
-        # --- Tier 1: Unified Power Topology (INPUT/PD + BATTERY/CAPACITY -> SYSTEM) ---
+        # --- Tier 1: Unified Power Topology (INPUT/PD + BATTERY -> SYSTEM) ---
         # Center the circuit once the connecting paths reach about 100 columns.
         hero_w = min(inner_w, 268)
         _draw_hero_cards(canvas, (width - hero_w) // 2, body_top, hero_w, hero_h, in_h, batt_h, state)
@@ -589,7 +592,7 @@ def _draw_hero_cards(
             canvas.put_char(vx, row, "┆", fg=theme.muted)
 
     # =========================================================================
-    # Bottom-Left Unified Card: BATTERY (% │ ±W + HP + V/A + CUR/MAX/DSN)
+    # Bottom-Left Unified Card: BATTERY (% + mAh + HP │ ±W + V/A │ cells)
     # =========================================================================
     _draw_battery_card(canvas, x_left, y_batt, battery_w, batt_h, state)
 
@@ -724,12 +727,12 @@ def _draw_charge_level(
     value = f"{level:.0f}" if level is not None else "—"
     color = level_color(level, theme)
     number_w = big_value_width(value, "%")
-    if w < number_w + 9:
+    if w < number_w + _MAX_BATTERY_BODY_W + 2:
         number_w = big_value_width(value, "%", tight=True)
 
     # Keep the icon compact even in very wide terminals. Center the whole
     # group so neither the digits nor their unit can overlap the battery.
-    body_w = min(7, w - number_w - 2)
+    body_w = min(_MAX_BATTERY_BODY_W, w - number_w - 2)
     if body_w >= 4 and level is not None:
         x += (w - number_w - body_w - 2) // 2
         filled = round(body_w * level / 100)
@@ -866,19 +869,16 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
     if batt_in:
         canvas.put_char(vx, y_batt, "▼", fg=theme.good, bold=True)
 
+    # Center the meters and optional cell readings together on wide screens.
+    cell_w = 0
     if show_cells:
         cell_w = 14 if inner_bw >= 67 else min(11, inner_bw - _MIN_METERS_W - 3)
-        _draw_cells(canvas, inner_bx + inner_bw - cell_w, y_batt + 1, cell_w, inner_bh, b, theme, s.lang)
         inner_bw -= cell_w + 3
+    main_w = min(inner_bw, _MAX_METERS_W)
+    inner_bx += (inner_bw - main_w) // 2
+    if cell_w:
+        _draw_cells(canvas, inner_bx + main_w + 3, y_batt + 1, cell_w, inner_bh, b, theme, s.lang)
 
-    # Preserve space for the signed wattmeter and the charge level before
-    # adding the optional comparison with design capacity.
-    cap_budget = inner_bw - _MIN_METERS_W - 3
-    cap_w = 0
-    if (cap_budget >= 10 and inner_bh >= 5 and b.design_capacity_mah
-            and b.raw_max_capacity_mah and b.raw_current_capacity_mah is not None):
-        cap_w = min(22, cap_budget, int(inner_bw * 0.30))
-    main_w = inner_bw - (cap_w + 3 if cap_w else 0)
     net_num = _fmt_big_watts(net_w, main_w - 3 - _MIN_LEVEL_W, signed_plus=True)
     net_min = max(_MIN_VA_W, big_value_width(net_num, "W", tight=True))
     level_min = _FULL_LEVEL_W if (b.level_percent or 0) >= 99.5 else _MIN_LEVEL_W
@@ -892,19 +892,6 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
     canvas.draw_big_value(watt_x, meter_y, watt_w, net_num, unit="W", fg=net_c, unit_fg=theme.muted)
     if inner_bh >= 5:
         _draw_battery_details(canvas, inner_bx, meter_y + 3, level_w, watt_x, watt_w, b, theme)
-
-    if cap_w:
-        cap_x = inner_bx + main_w + 3
-        for row in range(inner_bh):
-            canvas.put_char(cap_x - 2, meter_y + row, "│", fg=theme.border, dim=True)
-        cur_c = theme.good if snap.status in (PowerStatus.CHARGING, PowerStatus.FULLY_CHARGED) else theme.warn
-        cur_dim = theme.good_dim if snap.status in (PowerStatus.CHARGING, PowerStatus.FULLY_CHARGED) else theme.warn_dim
-        bars = [
-            ("CUR", b.raw_current_capacity_mah, cur_c, cur_dim),
-            ("MAX", b.raw_max_capacity_mah, theme.accent, theme.accent_dim),
-            ("DSN", b.design_capacity_mah, lerp_color(theme.border, theme.muted, 0.35), lerp_color(theme.border, theme.muted, 0.35)),
-        ]
-        _draw_capacity_chart(canvas, cap_x, y_batt + 1, cap_w, inner_bh, bars, b.design_capacity_mah, theme)
 
 
 def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState) -> None:
@@ -1361,45 +1348,6 @@ def _draw_usb_pd_pillars(
             canvas.put_centered(cur_x, y + h - 1, slot_w, v_lbl, fg=theme.muted)
 
         cur_x += slot_w
-
-
-def _draw_capacity_chart(
-    canvas: Canvas,
-    x: int,
-    y: int,
-    w: int,
-    h: int,
-    bars: list[tuple[str, int, Color, Color]],
-    max_val: int,
-    theme: Theme,
-) -> None:
-    if h < 3 or w < 10:
-        return
-    if w < 18:
-        # A vertical layout would run adjacent Ah labels together.
-        for idx, (label, val, color, dim) in enumerate(bars):
-            row = y + 2 * idx
-            canvas.put_text(x, row, label, fg=theme.muted)
-            canvas.put_right(x, row, w, f"{val / 1000:.1f}Ah", fg=color if idx == 0 else theme.text)
-            if idx < 2:
-                canvas.draw_hbar_gradient(x, row + 1, w, val / max_val, dim, color, theme.track)
-        return
-
-    n = len(bars)
-    slot_w = w // n
-    extra = w - slot_w * n
-    bar_w = max(2, min(4, slot_w - 2))
-    show_top = h >= 4
-    bar_top = y + 1 if show_top else y
-    bar_h = (h - 2) if show_top else (h - 1)
-
-    for idx, (label, val, top_c, bot_c) in enumerate(bars):
-        sx = x + extra // 2 + idx * slot_w
-        bx = sx + max(0, (slot_w - bar_w) // 2)
-        if show_top:
-            canvas.put_centered(sx, y, slot_w, f"{val/1000:.1f}Ah", fg=top_c if idx == 0 else theme.muted, bold=(idx == 0))
-        canvas.draw_vbar(bx, bar_top, bar_h, bar_w, val / max(1, max_val), top_fg=top_c, bottom_fg=bot_c, track_fg=theme.track)
-        canvas.put_centered(sx, y + h - 1, slot_w, label, fg=theme.muted)
 
 
 def _draw_labeled_gauge(

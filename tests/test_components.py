@@ -139,13 +139,37 @@ class TestSensorCards(unittest.TestCase):
                 self.assertIn("4.318V", text)
                 self.assertIn("4mV", text)
                 self.assertIn("32.1°C", text)
-                self.assertIn("CUR", text)
-                self.assertNotIn("Ah7.4Ah", text)
+                self.assertEqual(text.count("7397/7397 mAh"), 1)
+                self.assertNotRegex(text, r"\b(CUR|MAX|DSN)\b")
             compact = self.render(self.snap, 80, 24, lang)
             self.assertIn("C3", compact)
             self.assertIn("4.318V", compact)
             self.assertIn("~6.2W", compact)
             self.assertIn("GPU 3.1W", compact)
+
+    def test_wide_battery_card_centers_readings_as_one_group(self):
+        no_cells = replace(self.snap, battery=replace(self.snap.battery, cell_voltages_mv=()))
+        for snap in (self.snap, no_cells):
+            reference = None
+            for width in (128, 180, 254, 320):
+                with self.subTest(width=width, cells=bool(snap.battery.cell_voltages_mv)):
+                    rows = self.render(snap, width=width).splitlines()
+                    top = next(i for i, row in enumerate(rows) if " BATTERY · " in row)
+                    left, right = rows[top].index("╭") + 1, rows[top].index("╮")
+                    body = [row[left:right] for row in rows[top + 1:top + 6]]
+                    start = min(len(row) - len(row.lstrip()) for row in body)
+                    end = max(len(row.rstrip()) for row in body)
+                    if snap.battery.cell_voltages_mv:
+                        self.assertLessEqual(abs(start - (right - left - end)), 1)
+                    else:
+                        # Without cells the two meters share the card equally,
+                        # even when 0.0 W uses fewer columns than 100%.
+                        divider = body[-1].index("│")
+                        self.assertLessEqual(abs(divider - (len(body[-1]) - divider - 1)), 1)
+                    content = [row[start:end] for row in body]
+                    if reference is None:
+                        reference = content
+                    self.assertEqual(content, reference)
 
     def test_fallback_and_independent_readings(self):
         bare = replace(self.snap, components=ComponentPower(),
