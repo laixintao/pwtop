@@ -32,7 +32,7 @@ class Theme:
     muted: Color
     border: Color
     track: Color
-    # Primary graphic colors + deeper base stops for filled Braille area gradients
+    # Primary graphic colors + deeper base stops for meter gradients
     good: Color
     good_dim: Color
     accent: Color

@@ -466,7 +466,7 @@ class TestCanvasAndDashboard(unittest.TestCase):
                 self.assertEqual(app.build_state().chart_mode, mode)
             app.handle_key("l")
             frame = app.render_frame(80, 24, truecolor=False, full_screen=False)
-            for label in ("电源输入", "整机负载", "无内置电池", "功率收支覆盖图", "耗电排行"):
+            for label in ("电源输入", "整机负载", "无内置电池", "功率收支 (W)", "耗电排行"):
                 self.assertIn(label, frame)
             app.handle_key("l")
             app.handle_key("d")
@@ -483,7 +483,7 @@ class TestCanvasAndDashboard(unittest.TestCase):
         b = BrailleCanvas(4, 2)
         b.draw_line(0, 0, 7, 7, 2)
         c = Canvas(4, 2)
-        b.blit_to(c, 0, 0, grid_fg=8)
+        b.blit_to(c, 0, 0)
         self.assertTrue(ord(c.grid[0][0].ch) >= 0x2801)
 
     def test_dashboard_exact_row_widths_across_sizes_languages_and_themes(self) -> None:
