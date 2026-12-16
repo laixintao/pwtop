@@ -461,11 +461,14 @@ def _draw_hero_cards(
     y_batt = y + h - batt_h
 
     # SYSTEM card vertically centered beside the left stack
-    meter_h = 7 if state.is_desktop or h >= 14 else 6
     system_space = y_batt - y - 1 if stacked else h
-    meter_h = min(meter_h, system_space)
+    # The load bar needs two rows, including a clear row below the chip pins.
+    show_load_bar = (state.is_desktop or h >= 14) and system_space >= 8
+    meter_h = 8 if show_load_bar else min(6, system_space)
     fan_rows = min(len(snap.fans), system_space - meter_h)
-    sys_h = meter_h + fan_rows
+    # Leave a row below the title when it won't displace a sensor reading.
+    top_gap = int(meter_h + fan_rows < system_space)
+    sys_h = meter_h + fan_rows + top_gap
     y_sys = y if stacked else y + (h - sys_h) // 2
 
     # =========================================================================
@@ -663,7 +666,7 @@ def _draw_hero_cards(
     )
     load_fg = theme.muted if load_w is None else theme.load
     meter_w = sys_w - 3 if sys_w == 21 else sys_w - 4
-    _draw_power_meter(canvas, x_sys + 2, y_sys + 1, meter_w, load_w, load_fg, theme, system=True)
+    _draw_power_meter(canvas, x_sys + 2, y_sys + 1 + top_gap, meter_w, load_w, load_fg, theme, system=True)
 
     if state.is_desktop and load_w is None:
         sys_frac = 0.0
@@ -681,9 +684,9 @@ def _draw_hero_cards(
         sys_frac = 0.0
         sys_sub = snap.mac_model
 
-    if meter_h >= 7:
-        canvas.draw_hbar_gradient(x_sys + 2, y_sys + 4, sys_w - 4, sys_frac, start_fg=theme.load_dim, end_fg=theme.load, track_fg=theme.track)
-    sub_y = y_sys + meter_h - 2
+    sub_y = y_sys + sys_h - fan_rows - 2
+    if show_load_bar:
+        canvas.draw_hbar_gradient(x_sys + 2, sub_y - 1, sys_w - 4, sys_frac, start_fg=theme.load_dim, end_fg=theme.load, track_fg=theme.track)
     if meter_h >= 6:
         if not snap.is_waiting_smc and (snap.components.cpu_w is not None or snap.components.gpu_w is not None):
             _draw_components(canvas, x_sys + 1, sub_y, sys_w - 2, snap.components, theme)

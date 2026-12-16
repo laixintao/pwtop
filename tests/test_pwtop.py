@@ -378,10 +378,12 @@ class TestCanvasAndDashboard(unittest.TestCase):
                 with self.subTest(value=value, width=w):
                     rows = render_dashboard(w, 34, state).render_ansi(truecolor=False, full_screen=False).splitlines()
                     for title in (" SYSTEM ", " BATTERY · "):
-                        top = next(i for i, row in enumerate(rows) if title in row) + 1
+                        header = next(i for i, row in enumerate(rows) if title in row)
+                        start = rows[header].index(title)
                         # Align on the decimal to compare all three rows, excluding sign and unit.
-                        x = rows[top + 2].index("·", rows[top - 1].index(title)) - big_value_width(value[:2])
-                        self.assertEqual([row[x:x + width] for row in rows[top:top + 3]], expected)
+                        bottom = next(i for i in (header + 3, header + 4) if "·" in rows[i][start:])
+                        x = rows[bottom].index("·", start) - big_value_width(value[:2])
+                        self.assertEqual([row[x:x + width] for row in rows[bottom - 2:bottom + 1]], expected)
 
     def test_meter_glyphs_and_decimal_fit_the_measured_width(self) -> None:
         for value, unit in (("0123456789", "%"), ("100", "%"), ("-18.9", "W"), ("+62.7", "W")):
@@ -419,12 +421,17 @@ class TestCanvasAndDashboard(unittest.TestCase):
                     expected = theme.muted if scenario == DemoScenario.ON_BATTERY else theme.text
                     self.assertEqual(canvas.grid[2][plug].fg, expected)
                     system = next(i for i, row in enumerate(rows) if " SYSTEM " in row)
-                    icon = rows[system + 2].index(chip[1])
+                    left = rows[system].rindex("╭") + 1
+                    right = rows[system].rindex("╮")
+                    for gap in (system + 1, system + 5):
+                        self.assertEqual(rows[gap][left:right], " " * (right - left))
+                    icon = rows[system + 3].index(chip[1])
                     end = icon + len(chip[1])
-                    for row, line in enumerate(chip, system + 1):
+                    for row, line in enumerate(chip, system + 2):
                         self.assertEqual(rows[row][icon:end + 1], line + " ")
                     self.assertIn("W", rows[4].split("│")[1])
-                    self.assertIn("W", rows[system + 3][end:])
+                    self.assertIn("W", rows[system + 4][end:right])
+                    self.assertRegex(rows[system + 6][left:right], "[█░]")
 
     def test_plug_shrinks_or_hides_to_preserve_three_digit_wattage(self) -> None:
         snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
