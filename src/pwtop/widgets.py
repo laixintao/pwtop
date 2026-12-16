@@ -1,7 +1,8 @@
-"""Graphic-first TUI dashboard with unified power topology, stacked Braille balance chart, & PD pillars."""
+"""Graphic-first TUI dashboard with unified power topology, power history, & PD pillars."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -170,7 +171,7 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         # 2 crisp visual tiers (zero duplicated hardware cards):
         # 1) Unified Power Topology (Left: INPUT·ADAPTER·USB PD over BATTERY; Right: SYSTEM)
         #    with animated vertical CHG bridge & mirrored S-pipes into SYSTEM
-        # 2) Lower Half: Stacked Power Balance Chart (left) + Top Consumers Bar Chart (right, `v` toggles Battery Flow)
+        # 2) Lower Half: Power History (left) + Top Consumers Bar Chart (right, `v` toggles Battery Flow)
         in_h = 6 if body_h >= 24 else 5
         batt_h = 5 if state.is_desktop or body_h < 18 else 7
         # Extend the charging path only when there is room above the charts.
@@ -184,22 +185,27 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         _draw_hero_cards(canvas, (width - hero_w) // 2, body_top, hero_w, hero_h, in_h, batt_h, state)
         cur_y = body_top + hero_h
 
-        # --- Tier 2: Stacked Power Balance Chart + Top Power Consumers ---
+        # --- Tier 2: Power History + Top Power Consumers ---
         if chart_h >= 5:
-            show_top = state.is_desktop or state.right_panel_mode == "top"
+            split = inner_w >= 88 or (state.is_desktop and inner_w >= 78)
+            flow = split and not state.is_desktop and state.right_panel_mode == "battery_wave"
+            modes = ("input", "load") if state.is_desktop or flow else ("input", "load", "battery")
+            if state.chart_mode != "all":
+                modes = (state.chart_mode,)
             if state.is_desktop and (snap.effective_system_load_w is None or len(state.history) < 2):
                 _draw_top_consumers_panel(canvas, 1, cur_y, inner_w, chart_h, state)
-            elif inner_w >= 88 or (state.is_desktop and inner_w >= 78):
-                left_cw = int((inner_w - gap) * 0.56) if show_top else (inner_w - gap) // 2
-                right_cw = inner_w - gap - left_cw
-                _draw_power_balance_chart(canvas, 1, cur_y, left_cw, chart_h, state)
-
-                if show_top:
-                    _draw_top_consumers_panel(canvas, 1 + left_cw + gap, cur_y, right_cw, chart_h, state)
-                else:
-                    _draw_battery_waveform(canvas, 1 + left_cw + gap, cur_y, right_cw, chart_h, state)
+            elif not split or (flow and state.chart_mode == "battery"):
+                _draw_power_history(canvas, 1, cur_y, inner_w, chart_h, state, modes, battery_flow=flow)
             else:
-                _draw_power_balance_chart(canvas, 1, cur_y, inner_w, chart_h, state)
+                left_cw = (inner_w - gap) // 2 if flow else int((inner_w - gap) * 0.56)
+                # Both history panels must show the same time window, even at odd widths.
+                right_cw = left_cw if flow else inner_w - gap - left_cw
+                right_x = width - 1 - right_cw
+                _draw_power_history(canvas, 1, cur_y, left_cw, chart_h, state, modes)
+                if flow:
+                    _draw_power_history(canvas, right_x, cur_y, right_cw, chart_h, state, ("battery",), battery_flow=True)
+                else:
+                    _draw_top_consumers_panel(canvas, right_x, cur_y, right_cw, chart_h, state)
 
     _draw_footer(canvas, width, height, state)
 
@@ -670,7 +676,7 @@ def _draw_hero_cards(
     # =========================================================================
     y_in_out = y_in + (in_h - 1) // 2
     y_sys_in_top = y_in_out if stacked else y_sys + sys_h // 3
-    # Match the power balance chart without copying a missing meter's fallback.
+    # Direct supply excludes power sent to the battery.
     direct_w = min(t.system_power_in_w or 0.0, t.system_load_w or 0.0) if t else None
     if direct_sys:
         canvas.put_char(x_left + left_w - 1, y_in_out, "├", fg=theme.accent, bold=True)
@@ -1002,296 +1008,128 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
         canvas.put_right(inner_x, ry, inner_w, val_txt, fg=c_top if idx == 0 or cons.exact_watts is not None else theme.muted, bold=(idx == 0))
 
 
-def _draw_single_braille_axis(
-    canvas: Canvas,
-    inner_x: int,
-    plot_x: int,
-    plot_y: int,
-    plot_w: int,
-    plot_h: int,
-    legend_y: int,
-    axis_w: int,
-    y_min: float,
-    y_max: float,
-    zero_row: int,
-    t_start: str,
-    t_end: str,
-    theme: Theme,
+_TRACE_LABEL_W = 18  # series name, latest reading and watt scale
+
+
+def _power_range(values: list[float]) -> tuple[int, int]:
+    """Round the visible range outwards, leaving headroom even on a flat trace."""
+    low, high = min(values), max(values)
+    span = high - low
+    # Allow 5% headroom and keep small fluctuations from filling the plot.
+    pad = max(1.0, span * 0.05, (6.0 - span) / 2)
+    bottom = math.floor((low - pad) / 5) * 5
+    top = math.ceil((high + pad) / 5) * 5
+    if low < 0 < high:
+        # Keep the direction legible even when one side of zero is much smaller.
+        limit = max(-bottom, top)
+        return -limit, limit
+    if low >= 0:
+        bottom = max(0, bottom)
+    elif high <= 0:
+        top = min(0, top)
+    return bottom, top
+
+
+def _draw_power_trace(
+    canvas: Canvas, x: int, y: int, w: int, h: int,
+    mode: str, values: list[float], theme: Theme, s: Strings,
 ) -> None:
-    y_span = max(1.0, y_max - y_min)
-    tick_rows = {0, plot_h - 1}
-    mid_r = plot_h // 2
-    if plot_h >= 5 and abs(mid_r - zero_row) > 1:
-        tick_rows.add(mid_r)
-
-    rail_x = plot_x - 1
-    for r in range(plot_h):
-        ry = plot_y + r
-        if r == zero_row:
-            canvas.put_char(rail_x, ry, "┼", fg=theme.border)
-            canvas.put_right(inner_x, ry, axis_w - 2, "0", fg=theme.muted)
-        elif r in tick_rows:
-            val = y_max - (r / max(1, plot_h - 1)) * y_span
-            canvas.put_char(rail_x, ry, "┤", fg=theme.border)
-            canvas.put_right(inner_x, ry, axis_w - 2, f"{int(round(val))}", fg=theme.muted)
-        else:
-            canvas.put_char(rail_x, ry, "│", fg=theme.border, dim=True)
-
-    canvas.put_char(rail_x, legend_y, "└", fg=theme.border)
-    canvas.put_text(plot_x + 1, legend_y, t_start, fg=theme.muted, dim=True)
-    canvas.put_right(plot_x, legend_y, plot_w, t_end, fg=theme.muted, dim=True)
-
-
-def _decompose_power_bands(pt: TelemetrySample) -> tuple[float, float, float]:
-    """Decomposes a sample into 3 non-overlapping stacked bands from 0W upward:
-       - ac_to_sys:   Adapter power covering System Load (cyan, 0 -> min(in, load))
-       - batt_to_sys: Battery discharge covering remaining System Load (amber, stacked above ac_to_sys)
-       - ac_to_batt:  Surplus Adapter power exceeding System Load to charge Battery (emerald, stacked above Sys Load)
-       Note: AC + Battery supply can exceed Sys Load (when charging, or slightly due to regulator loss).
-    """
-    in_w = max(0.0, pt.input_power_w)
-    load_w = max(0.0, pt.system_load_w)
-    net_b = pt.net_battery_power_w
-
-    ac_to_sys = min(in_w, load_w) if in_w > 0.1 else 0.0
-    ac_to_batt = max(0.0, net_b) if net_b > 0.1 else 0.0
-    batt_to_sys = max(0.0, -net_b) if net_b < -0.1 else 0.0
-    if in_w <= 0.1 and batt_to_sys <= 0.1 and load_w > 0.1:
-        batt_to_sys = load_w
-    return ac_to_sys, ac_to_batt, batt_to_sys
-
-
-def _draw_power_balance_chart(canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState) -> None:
-    """All-positive (>=0W) Power Coverage Chart with crisp Sys Load reference line:
-       - Purple line (━ Sys):     Live System Load curve (top cap when discharging; divider when charging)
-       - Cyan fill   (■ AC→Sys):  Adapter power covering System Load
-       - Amber fill  (■ Batt→Sys):Battery discharge covering System Load (stacked on top of AC when hybrid)
-       - Green fill  (■ AC→Batt): Surplus Adapter power above System Load charging the Battery
-    """
-    theme = state.theme
-    s = state.strings
-    samples = state.history
-
-    mode = state.chart_mode
-    show_load_line = mode in ("all", "load")
-    show_ac_sys = mode in ("all", "input") if state.is_desktop else mode in ("all", "load", "input")
-    show_ac_batt = mode in ("all", "input", "battery")
-    show_batt_sys = mode in ("all", "load", "battery")
-
-    # Compute stacked totals & Sys Load for Y scale
-    if state.is_desktop:
-        decomposed = [(pt.input_power_w, 0.0, 0.0) for pt in samples]
+    """One directly labelled line. Keep the plot origin fixed across series and heights."""
+    battery = mode == "battery"
+    latest = round(values[-1], 1) or 0.0
+    color = theme.accent if mode == "input" else theme.load
+    if battery:
+        color = net_power_color(latest, theme)
+    label = "■ " + s.chart_mode_label(mode)
+    watts = f"{latest:+.1f}W" if battery and latest else f"{latest:.1f}W"
+    label_y = y + max(0, (h - 2) // 2)
+    canvas.put_text(x, label_y, label, fg=color, bold=True)
+    if h == 1:
+        canvas.put_right(x, y, _TRACE_LABEL_W - 1, watts, fg=color)
     else:
-        decomposed = [_decompose_power_bands(pt) for pt in samples]
-    totals = [
-        max(
-            (a_s if show_ac_sys else 0.0) + (a_b if show_ac_batt else 0.0) + (b_s if show_batt_sys else 0.0),
-            pt.system_load_w if show_load_line else 0.0,
-        )
-        for pt, (a_s, a_b, b_s) in zip(samples, decomposed)
-    ]
-    peak_w = max(totals, default=0.0)
-    right_lbl = f"[{s.chart_mode_label(mode).lower()}]" if mode != "all" else None
+        canvas.put_text(x + 2, label_y + 1, watts, fg=color)
 
-    title = "POWER BALANCE (W)" if s.lang == "en" else "功率收支覆盖图 (W)"
-    canvas.draw_box(
-        x,
-        y,
-        w,
-        h,
-        border_fg=theme.border,
-        title=title,
-        title_fg=theme.muted,
-        right_label=right_lbl,
-        right_fg=theme.muted,
-        rounded=True,
-    )
+    plot_x = x + _TRACE_LABEL_W
+    plot = BrailleCanvas(w - _TRACE_LABEL_W, h)
+    low, high = _power_range(values)
 
-    inner_x = x + 2
-    inner_w = w - 4
-    plot_y = y + 1
-    legend_y = y + h - 2
-    plot_h = legend_y - plot_y
-    if plot_h < 2 or len(samples) < 2:
-        canvas.put_centered(inner_x, y + h // 2, inner_w, s.chart_waiting, fg=theme.muted)
+    def to_y(value: float) -> int:
+        return round((high - value) * (plot.px_height - 1) / (high - low))
+
+    zero = to_y(0)
+    zero_row = zero // 4 if low < 0 < high and h >= 3 else None
+    if h > 1:
+        ticks = {0: str(high), h - 1: str(low)}
+        if zero_row is not None:
+            ticks[zero_row] = "0"
+            # With an even row count, zero sits at the top of the middle cell.
+            canvas.draw_hline(plot_x, y + zero_row, plot.cell_width, "▔" if h % 2 == 0 else "─",
+                              fg=theme.border, dim=True)
+        elif h >= 7:
+            ticks[h // 2] = _fmt_clean((low + high) / 2)
+            for col in range(1, plot.cell_width, 4):
+                canvas.put_char(plot_x + col, y + h // 2, "·", fg=theme.border)
+        for row in range(h):
+            if row in ticks:
+                canvas.put_right(plot_x - 7, y + row, 5, ticks[row], fg=theme.muted)
+            canvas.put_char(plot_x - 1, y + row, "┤" if row in ticks else "│", fg=theme.border)
+
+    x0, y0 = 0, to_y(values[0])
+    for i, value in enumerate(values[1:], 1):
+        x1 = round(i * (plot.px_width - 1) / (len(values) - 1))
+        y1 = to_y(value)
+        if battery:
+            # A plug/unplug can cross zero within a single line segment.
+            previous = values[i - 1]
+            if previous * value < 0:
+                crossing = round(x0 + (x1 - x0) * previous / (previous - value))
+                plot.draw_line(x0, y0, crossing, zero, net_power_color(previous, theme))
+                x0, y0 = crossing, zero
+            color = net_power_color(value or previous, theme)
+        plot.draw_line(x0, y0, x1, y1, color)
+        x0, y0 = x1, y1
+    plot.blit_to(canvas, plot_x, y)
+
+
+def _draw_power_history(
+    canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState,
+    modes: tuple[str, ...], *, battery_flow: bool = False,
+) -> None:
+    theme, s = state.theme, state.strings
+    title = "POWER BALANCE (W)" if s.lang == "en" else "功率收支 (W)"
+    if battery_flow:
+        title = "BATTERY FLOW (W)" if s.lang == "en" else "电池净功率 (W)"
+    canvas.draw_box(x, y, w, h, border_fg=theme.border, title=title, title_fg=theme.muted)
+    if len(state.history) < 2:
+        canvas.put_centered(x + 2, y + h // 2, w - 4, s.chart_waiting, fg=theme.muted)
         return
 
-    axis_w = 5
-    plot_x = inner_x + axis_w
-    plot_w = max(8, inner_w - axis_w)
+    # Every trace uses the same samples and two Braille dots per terminal column.
+    plot_w = w - 4 - _TRACE_LABEL_W
+    visible = state.history[-2 * plot_w:]
+    series = {
+        "input": [pt.input_power_w for pt in visible],
+        "load": [pt.system_load_w for pt in visible],
+        "battery": [pt.net_battery_power_w for pt in visible],
+    }
+    count = len(modes)
+    rows = h - 2
+    gap = 1 if rows >= 3 * count - 1 else 0
+    trace_h = (rows - (count - 1) * gap) // count
+    for idx, mode in enumerate(modes):
+        offset = round(idx * (rows - trace_h) / max(1, count - 1))
+        _draw_power_trace(canvas, x + 2, y + 1 + offset, w - 4, trace_h, mode, series[mode], theme, s)
 
-    y_min = 0.0
-    y_max = max(15.0, peak_w * 1.15)
-    y_span = max(1.0, y_max - y_min)
-
-    braille = BrailleCanvas(plot_w, plot_h)
-    base_py = braille.px_height - 1
-
-    def to_py(val: float) -> int:
-        return max(0, min(base_py, int(round((1.0 - (val - y_min) / y_span) * base_py))))
-
-    visible_n = min(len(samples), braille.px_width)
-    vis_samples = samples[-visible_n:]
-    vis_decomp = decomposed[-visible_n:]
-    nv = len(vis_samples)
-
-    band_ac_sys: list[tuple[int, int, int]] = []
-    band_ac_batt: list[tuple[int, int, int]] = []
-    band_batt_sys: list[tuple[int, int, int]] = []
-    pts_load: list[tuple[int, int]] = []
-
-    for idx, (pt, (ac_sys, ac_batt, batt_sys)) in enumerate(zip(vis_samples, vis_decomp)):
-        px = int(round(idx * (braille.px_width - 1) / max(1, nv - 1)))
-        pts_load.append((px, to_py(max(0.0, pt.system_load_w))))
-        cur_w = 0.0
-
-        # Layer 1 (bottom): AC -> System (cyan)
-        if show_ac_sys and ac_sys > 0.1:
-            next_w = cur_w + ac_sys
-            band_ac_sys.append((px, to_py(cur_w), to_py(next_w)))
-            cur_w = next_w
-        else:
-            band_ac_sys.append((px, to_py(cur_w), to_py(cur_w)))
-
-        # Layer 2 (above AC->Sys): Battery -> System (amber) when discharging / hybrid boost
-        if show_batt_sys and batt_sys > 0.1:
-            next_w = cur_w + batt_sys
-            band_batt_sys.append((px, to_py(cur_w), to_py(next_w)))
-            cur_w = next_w
-        else:
-            band_batt_sys.append((px, to_py(cur_w), to_py(cur_w)))
-
-        # Layer 3 (above Sys Load): Surplus AC -> Battery (emerald) when charging
-        if show_ac_batt and ac_batt > 0.1:
-            next_w = cur_w + ac_batt
-            band_ac_batt.append((px, to_py(cur_w), to_py(next_w)))
-            cur_w = next_w
-        else:
-            band_ac_batt.append((px, to_py(cur_w), to_py(cur_w)))
-
-    # Draw filled supply coverage bands, then crisp purple Sys Load curve on top (highest priority)
-    braille.fill_stacked_band(band_ac_batt, theme.good, theme.good_dim, prio=12)
-    braille.fill_stacked_band(band_batt_sys, theme.warn, theme.warn_dim, prio=20)
-    braille.fill_stacked_band(band_ac_sys, theme.accent, theme.accent_dim, prio=25)
-    if show_load_line:
-        for (x0, y0), (x1, y1) in zip(pts_load, pts_load[1:]):
-            braille.draw_line(x0, y0, x1, y1, theme.load, prio=45)
-
-    braille.blit_to(canvas, plot_x, plot_y, grid_fg=theme.border, zero_row=plot_h - 1)
-    _draw_single_braille_axis(
-        canvas,
-        inner_x,
-        plot_x,
-        plot_y,
-        plot_w,
-        plot_h,
-        legend_y,
-        axis_w,
-        y_min,
-        y_max,
-        plot_h - 1,
-        vis_samples[0].timestamp.strftime("%H:%M:%S"),
-        vis_samples[-1].timestamp.strftime("%H:%M:%S"),
-        theme,
-    )
-
-    # Crystal-clear coverage legend (auto-adapts compact labels on narrower plots)
-    if s.lang == "en":
-        if plot_w >= 58:
-            l0, l1, l2, l3 = "━ Sys", "■ AC→Sys", "■ AC→Batt", "■ Batt→Sys"
-        else:
-            l0, l1, l2, l3 = "━ Sys", "■ AC", "■ +Batt", "■ -Batt"
-    else:
-        l0, l1, l2, l3 = "━ 负载", "■ 电源", "■ 充入", "■ 放电"
-
-    leg_items = [
-        (l0, theme.load if show_load_line else theme.track, show_load_line),
-        (f"  {l1}", theme.accent if show_ac_sys else theme.track, show_ac_sys),
-        (f"  {l2}", theme.good if show_ac_batt else theme.track, show_ac_batt),
-        (f"  {l3}", theme.warn if show_batt_sys else theme.track, show_batt_sys),
-    ]
-    if state.is_desktop:
-        label = "Input" if s.lang == "en" else "输入"
-        leg_items = [leg_items[0], (f"  ■ {label}", theme.accent if show_ac_sys else theme.track, show_ac_sys)]
-    leg_w = sum(text_width(t) for t, _, _ in leg_items)
-    lx = plot_x + (plot_w - leg_w) // 2
-    if lx > plot_x + 9 and lx + leg_w < plot_x + plot_w - 9:
-        for txt, col, active in leg_items:
-            lx += canvas.put_text(lx, legend_y, txt, fg=col, bold=active, dim=not active)
-
-
-def _draw_battery_waveform(canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState) -> None:
-    """Right dual-oscilloscope panel: Pure Net Battery Power (emerald above 0W, amber below 0W)."""
-    theme = state.theme
-    s = state.strings
-    samples = state.history
-
-    last = samples[-1] if samples else None
-    discharging = bool(last and last.net_battery_power_w < -0.05)
-    top_c = theme.warn if discharging else theme.good
-    bot_c = theme.warn_dim if discharging else theme.good_dim
-
-    title = "BATTERY FLOW (W)" if s.lang == "en" else "电池净功率 (W)"
-    right_lbl = f"{last.net_battery_power_w:+.1f}W" if last else None
-
-    canvas.draw_box(
-        x,
-        y,
-        w,
-        h,
-        border_fg=theme.border,
-        title=title,
-        title_fg=theme.muted,
-        right_label=right_lbl,
-        right_fg=top_c,
-        rounded=True,
-    )
-
-    inner_x = x + 2
-    inner_w = w - 4
-    plot_y = y + 1
-    legend_y = y + h - 2
-    plot_h = legend_y - plot_y
-    if plot_h < 2 or len(samples) < 2:
-        canvas.put_centered(inner_x, y + h // 2, inner_w, s.chart_waiting, fg=theme.muted)
-        return
-
-    axis_w = 5
-    plot_x = inner_x + axis_w
-    plot_w = max(8, inner_w - axis_w)
-
-    bvals = [pt.net_battery_power_w for pt in samples]
-    bmin = min(bvals)
-    bmax = max(bvals)
-    if bmax <= 0.1 and bmin < -0.1:
-        y_max = 0.0
-        y_min = min(-15.0, bmin * 1.18)
-    elif bmin >= -0.1:
-        y_min = 0.0
-        y_max = max(15.0, bmax * 1.18)
-    else:
-        lim = max(abs(bmin), abs(bmax), 10.0) * 1.15
-        y_min, y_max = -lim, lim
-    y_span = max(1.0, y_max - y_min)
-
-    braille = BrailleCanvas(plot_w, plot_h)
-
-    def to_py(val: float) -> int:
-        return max(0, min(braille.px_height - 1, int(round((1.0 - (val - y_min) / y_span) * (braille.px_height - 1)))))
-
-    zero_py = to_py(0.0)
-    visible = samples[-braille.px_width :]
-    nv = len(visible)
-    b_pts = [(int(round(i * (braille.px_width - 1) / max(1, nv - 1))), to_py(pt.net_battery_power_w)) for i, pt in enumerate(visible)]
-
-    braille.fill_area(b_pts, zero_py, top_c, bot_c, prio=20)
-    zero_row = zero_py // 4
-    braille.blit_to(canvas, plot_x, plot_y, grid_fg=theme.border, zero_row=zero_row)
-
-    _draw_single_braille_axis(
-        canvas, inner_x, plot_x, plot_y, plot_w, plot_h, legend_y, axis_w, y_min, y_max, zero_row,
-        visible[0].timestamp.strftime("%H:%M:%S"), visible[-1].timestamp.strftime("%H:%M:%S"), theme,
-    )
+    plot_x = x + 2 + _TRACE_LABEL_W
+    start = visible[0].timestamp.strftime("%H:%M:%S")
+    end = visible[-1].timestamp.strftime("%H:%M:%S")
+    canvas.put_text(plot_x - 1, y + h - 1, f" {start} ", fg=theme.muted)
+    if plot_w >= 44 and len(visible) >= 5:
+        mid = len(visible) // 2
+        col = round(mid * (plot_w - 1) / (len(visible) - 1))
+        stamp = visible[mid].timestamp.strftime("%H:%M:%S")
+        canvas.put_text(plot_x + col - 5, y + h - 1, f" {stamp} ", fg=theme.muted)
+    canvas.put_right(x, y + h - 1, w - 2, f" {end} ", fg=theme.muted)
 
 
 def _draw_usb_pd_pillars(
@@ -1425,7 +1263,7 @@ def _draw_footer(canvas: Canvas, width: int, height: int, state: DashboardState)
         ("q", "quit" if s.lang == "en" else "退出"),
         ("space", "pause" if s.lang == "en" else "暂停"),
         ("1/2/5", "rate" if s.lang == "en" else "频率"),
-        ("g", "wave" if s.lang == "en" else "波形"),
+        ("g", "chart" if s.lang == "en" else "图表"),
         ("v", "top/flow" if s.lang == "en" else "排行/波形"),
         ("c", "copy" if s.lang == "en" else "复制"),
         ("t", "theme" if s.lang == "en" else "主题"),

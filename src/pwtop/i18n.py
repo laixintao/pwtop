@@ -253,9 +253,9 @@ class Strings:
     def chart_mode_label(self, mode: str) -> str:
         return {
             "all": self._t("全部", "All"),
-            "input": self._t("仅输入", "Input"),
-            "load": self._t("仅负载", "Load"),
-            "battery": self._t("仅电池", "Battery"),
+            "input": self._t("输入", "Input"),
+            "load": self._t("负载", "Load"),
+            "battery": self._t("电池", "Battery"),
         }.get(mode, mode)
 
     # Footer / Help / Toasts
@@ -294,8 +294,8 @@ class Strings:
             ("Space / p", self._t("暂停 / 恢复自动刷新", "Pause / resume polling")),
             ("1 / 2 / 5", self._t("切换刷新间隔 (1s / 2s / 5s)", "Set refresh interval (1s / 2s / 5s)")),
             ("+ / -", self._t("微调刷新间隔", "Increase / decrease interval")),
-            ("g", self._t("切换波形曲线 (全部/输入/负载/电池)", "Cycle waveform series filter")),
-            ("v", self._t("切换右侧面板 (耗电排行 / 电池波形)", "Toggle right panel (Top Consumers / Battery Flow)")),
+            ("g", self._t("切换功率图 (全部/输入/负载/电池)", "Cycle charts (All / Input / Load / Battery)")),
+            ("v", self._t("切换耗电排行 / 电池净功率", "Toggle Top Consumers / Battery Flow")),
             ("c", self._t("复制纯文本报告到剪贴板", "Copy plain-text report to clipboard")),
             ("t", self._t("切换配色主题", "Cycle color theme")),
             ("l", self._t("切换语言 (中文 / EN)", "Toggle language (中文 / EN)")),

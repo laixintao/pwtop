@@ -1,4 +1,4 @@
-"""Zero-dependency 2D cell-grid ANSI/TrueColor TUI engine with filled Braille waves & block gauges."""
+"""Zero-dependency 2D cell-grid ANSI/TrueColor TUI engine with Braille lines & block gauges."""
 
 from __future__ import annotations
 
@@ -476,7 +476,7 @@ class Canvas:
 
 
 class BrailleCanvas:
-    """High-resolution 2x4 sub-pixel Unicode Braille plotting buffer supporting filled area gradients."""
+    """High-resolution 2x4 sub-pixel Unicode Braille line plotting buffer."""
 
     def __init__(self, cell_width: int, cell_height: int) -> None:
         self.cell_width = max(1, cell_width)
@@ -485,26 +485,23 @@ class BrailleCanvas:
         self.px_height = self.cell_height * 4
         self.bits: list[list[int]] = [[0] * self.cell_width for _ in range(self.cell_height)]
         self.colors: list[list[Color]] = [[None] * self.cell_width for _ in range(self.cell_height)]
-        self.priority: list[list[int]] = [[0] * self.cell_width for _ in range(self.cell_height)]
 
-    def set_pixel(self, px: int, py: int, color: Color, prio: int = 10) -> None:
+    def set_pixel(self, px: int, py: int, color: Color) -> None:
         if not (0 <= px < self.px_width and 0 <= py < self.px_height):
             return
         cx, dx = divmod(px, 2)
         cy, dy = divmod(py, 4)
         self.bits[cy][cx] |= _BRAILLE_BITS[dy][dx]
-        if prio >= self.priority[cy][cx]:
-            self.colors[cy][cx] = color
-            self.priority[cy][cx] = prio
+        self.colors[cy][cx] = color
 
-    def draw_line(self, x0: int, y0: int, x1: int, y1: int, color: Color, prio: int = 20) -> None:
+    def draw_line(self, x0: int, y0: int, x1: int, y1: int, color: Color) -> None:
         dx = abs(x1 - x0)
         dy = -abs(y1 - y0)
         sx = 1 if x0 < x1 else -1
         sy = 1 if y0 < y1 else -1
         err = dx + dy
         while True:
-            self.set_pixel(x0, y0, color, prio=prio)
+            self.set_pixel(x0, y0, color)
             if x0 == x1 and y0 == y1:
                 break
             e2 = 2 * err
@@ -515,100 +512,10 @@ class BrailleCanvas:
                 err += dx
                 y0 += sy
 
-    def fill_area(
-        self,
-        xs_ys: list[tuple[int, int]],
-        zero_py: int,
-        crest_color: Color,
-        base_color: Color,
-        prio: int = 10,
-    ) -> None:
-        """Draws a smooth interpolated curve and fills vertically toward zero_py with a color gradient."""
-        if not xs_ys:
-            return
-        # Build per-px-column interpolated curve Y
-        col_y: dict[int, int] = {}
-        if len(xs_ys) == 1:
-            col_y[xs_ys[0][0]] = xs_ys[0][1]
-        else:
-            for (x0, y0), (x1, y1) in zip(xs_ys, xs_ys[1:]):
-                if x1 == x0:
-                    col_y[x0] = y0
-                    continue
-                step = 1 if x1 > x0 else -1
-                span = abs(x1 - x0)
-                for px in range(x0, x1 + step, step):
-                    t = abs(px - x0) / span
-                    col_y[px] = int(round(y0 + (y1 - y0) * t))
-
-        for px, py in col_y.items():
-            lo = min(py, zero_py)
-            hi = max(py, zero_py)
-            span = max(1, hi - lo)
-            for y_cur in range(lo, hi + 1):
-                # 0.0 at crest (py) -> 1.0 at zero baseline (zero_py)
-                dist_from_crest = abs(y_cur - py) / span
-                c = lerp_color(crest_color, base_color, dist_from_crest * 0.88)
-                is_crest = abs(y_cur - py) <= 1
-                self.set_pixel(px, y_cur, crest_color if is_crest else c, prio=(prio + 5 if is_crest else prio))
-
-    def fill_stacked_band(
-        self,
-        xs_ylow_yhigh: list[tuple[int, int, int]],
-        crest_color: Color,
-        base_color: Color,
-        prio: int = 10,
-    ) -> None:
-        """Fills a non-overlapping stacked band between y_low (bottom, larger py) and y_high (top, smaller py)."""
-        if not xs_ylow_yhigh:
-            return
-        col_bounds: dict[int, tuple[int, int]] = {}
-        if len(xs_ylow_yhigh) == 1:
-            x0, yl, yh = xs_ylow_yhigh[0]
-            col_bounds[x0] = (yl, yh)
-        else:
-            for (x0, yl0, yh0), (x1, yl1, yh1) in zip(xs_ylow_yhigh, xs_ylow_yhigh[1:]):
-                if x1 == x0:
-                    col_bounds[x0] = (yl1, yh1)
-                    continue
-                both_active = (yh0 < yl0) and (yh1 < yl1)
-                step = 1 if x1 > x0 else -1
-                span = abs(x1 - x0)
-                for px in range(x0, x1 + step, step):
-                    if both_active:
-                        t = abs(px - x0) / span
-                        yl = int(round(yl0 + (yl1 - yl0) * t))
-                        yh = int(round(yh0 + (yh1 - yh0) * t))
-                    else:
-                        # Step cleanly at zero-to-nonzero boundaries so plug/unplug transitions stay crisp
-                        use_left = abs(px - x0) < (span / 2.0)
-                        yl, yh = (yl0, yh0) if use_left else (yl1, yh1)
-                    col_bounds[px] = (yl, yh)
-
-        for px, (y_low, y_high) in col_bounds.items():
-            if y_high >= y_low:
-                continue  # Zero-thickness band at this column
-            span = max(1, y_low - y_high)
-            for y_cur in range(y_high, y_low):
-                dist = (y_cur - y_high) / span
-                c = lerp_color(crest_color, base_color, dist * 0.72)
-                is_top = (y_cur - y_high) <= 1
-                self.set_pixel(px, y_cur, crest_color if is_top else c, prio=(prio + 4 if is_top else prio))
-
-    def blit_to(
-        self,
-        canvas: Canvas,
-        x: int,
-        y: int,
-        grid_fg: Color,
-        zero_row: Optional[int] = None,
-    ) -> None:
+    def blit_to(self, canvas: Canvas, x: int, y: int) -> None:
+        """Overlay the line without erasing guides in empty cells."""
         for cy in range(self.cell_height):
             for cx in range(self.cell_width):
                 mask = self.bits[cy][cx]
                 if mask:
                     canvas.put_char(x + cx, y + cy, chr(0x2800 + mask), fg=self.colors[cy][cx])
-                elif zero_row is not None and cy == zero_row:
-                    canvas.put_char(x + cx, y + cy, "─", fg=grid_fg, dim=True)
-                else:
-                    canvas.put_char(x + cx, y + cy, " ")

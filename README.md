@@ -17,7 +17,7 @@ Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powe
   - **System power** shows CPU and GPU watts below the whole-Mac reading when the counters are available. The component values are averages over the sampling interval.
   - **Battery** shows charge, remaining and full capacity in mAh, health, cycle count, net power, voltage and current. Supported batteries also show pack temperature, individual series cell voltages and the difference between the highest and lowest cell voltages (`ΔV`).
   - **Animated power flow** shows charging in green, direct supply in cyan and battery discharge in amber. Wide terminals give the paths more room and show watts beside the active lines when readings are available. Dashed lines indicate inactive paths.
-- **Stacked Power Coverage Chart (`POWER BALANCE`)**: `2×4` Unicode Braille chart strictly above `0W` showing the `Sys Load` curve (`━ Sys`) with non-overlapping supply coverage (`■ AC`, `■ +Batt`, `■ -Batt`).
+- **Power history (`POWER BALANCE`)** shows separate lines for input, system load and, on MacBooks, net battery power. Read across a row to follow a trend or down a column to compare the same sample. Each row shows its latest watts and uses its own scale. Positive battery power means charging, negative means discharging.
 - **Live Top Power Consumers (`TOP CONSUMERS`)**: Graphical horizontal bar chart aggregating `WindowServer`, Chrome/Zoom/VS Code helpers, and USB-C PowerOut (press `v` to toggle with `BATTERY FLOW`).
 - **Native Transparency & Bilingual UI**: Transparent terminal background across 4 themes (`vivid`, `light`, `mono`, `ansi`), English default with live `EN / 中文` toggle (`l`), one-key plain-text report copy (`c` via `pbcopy`), and zero third-party runtime dependencies.
 
@@ -120,8 +120,8 @@ codes. pwtop leaves undocumented bits in their raw form.
 | `Space` / `p` | Pause / resume live polling |
 | `1` / `2` / `5` | Set refresh interval (`1s` / `2s` / `5s`) |
 | `+` / `-` | Increase / decrease refresh interval |
-| `g` | Cycle chart series (`All` / `Input` / `Load`, plus `Battery` on MacBooks) |
-| `v` | Toggle `Top Consumers` / `Battery Flow` on MacBooks |
+| `g` | Show all power traces or expand one (`Input` / `Load`, plus `Battery` on MacBooks) |
+| `v` | On MacBooks at 90 columns or wider, replace `Top Consumers` with a larger battery chart. In `Battery` mode the chart expands to full width. |
 | `c` | Copy plain-text report to clipboard (`pbcopy`) |
 | `t` | Cycle TrueColor theme |
 | `l` | Toggle language (`EN` / `中文`) |
@@ -176,6 +176,7 @@ make patch   # or make minor / make major
     ├── test_pwtop.py
     ├── test_components.py
     ├── test_fans_charging.py
+    ├── test_power_history.py
     └── test_mac_matrix.py
 ```
 
