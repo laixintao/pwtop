@@ -1,6 +1,6 @@
 """pwtop — Zero-dependency TrueColor macOS power, battery & USB PD TUI monitor."""
 
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 
 from .app import main
 
