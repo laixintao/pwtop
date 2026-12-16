@@ -53,16 +53,24 @@ def status_color(status: PowerStatus, theme: Theme) -> Color:
     return theme.muted
 
 
-def level_colors(percent: Optional[float], status: PowerStatus, theme: Theme) -> tuple[Color, Color]:
+def level_color(percent: Optional[float], theme: Theme) -> Color:
     if percent is None:
-        return theme.accent_dim, theme.accent
+        return theme.muted
     if percent <= 20:
-        return theme.danger, theme.warn
-    if status == PowerStatus.ON_BATTERY:
-        return theme.warn, theme.good if percent > 40 else theme.warn
-    if status == PowerStatus.EXTERNAL_NOT_CHARGING:
-        return theme.accent_dim, theme.accent
-    return theme.good, theme.accent
+        return theme.danger
+    if percent <= 40:
+        return theme.warn
+    return theme.good
+
+
+def health_color(percent: Optional[float], theme: Theme) -> Color:
+    if percent is None:
+        return theme.muted
+    if percent < 60:
+        return theme.danger
+    if percent < 80:
+        return theme.warn
+    return theme.good
 
 
 def net_power_color(watts: Optional[float], theme: Theme) -> Color:
@@ -90,6 +98,40 @@ def _fmt_big_watts(val: Optional[float], max_inner_w: int, signed_plus: bool = F
     if big_value_width(candidate, "W", tight=True) <= max_inner_w:
         return candidate
     return f"{prefix}{mag:.0f}"
+
+
+_PLUG = (" ╻ ╻ ", "╭┸─┸╮", "╰─┰─╯")
+_TERMINAL = ("╭───╮", "│>_ │", "┷━━━┷")
+_PROMPT = ("  ", ">_", "  ")
+
+# Allow for a small battery and a space alongside the percentage.
+_MIN_LEVEL_W = 6 + big_value_width("99", "%", tight=True)
+_FULL_LEVEL_W = 6 + big_value_width("100", "%", tight=True)
+_MIN_NET_W = big_value_width("-99.9", "W", tight=True)
+_MIN_VA_W = len("12.60V +3.30A")
+_MIN_METERS_W = max(_MIN_LEVEL_W + _MIN_NET_W, _FULL_LEVEL_W + _MIN_VA_W) + 3
+_MIN_WITH_CELLS = _MIN_METERS_W + 3 + 9
+
+
+def _draw_power_meter(
+    canvas: Canvas, x: int, y: int, w: int, watts: Optional[float],
+    icon: tuple[str, str, str], color: Color, theme: Theme,
+) -> None:
+    value = _fmt_big_watts(watts, w)
+    if icon == _TERMINAL and big_value_width(value, "W", tight=True) + len(icon[0]) + 1 > w:
+        icon = _PROMPT
+    icon_w = len(icon[0])
+    number_w = big_value_width(value, "W")
+    if icon_w + 1 + number_w > w:
+        number_w = big_value_width(value, "W", tight=True)
+    gap = min(2, w - icon_w - number_w)
+    if gap >= 1:
+        x += (w - icon_w - gap - number_w) // 2
+        for row, line in enumerate(icon):
+            canvas.put_text(x, y + row, line, fg=color)
+        x += icon_w + gap
+        w = number_w
+    canvas.draw_big_value(x, y, w, value, unit="W", fg=color, unit_fg=theme.muted)
 
 
 def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
@@ -126,13 +168,8 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         # 1) Unified Power Topology (Left: INPUT·ADAPTER·USB PD over BATTERY·HP·CAPACITY; Right: SYSTEM)
         #    with animated vertical CHG bridge & mirrored S-pipes into SYSTEM
         # 2) Lower Half: Stacked Power Balance Chart (left) + Top Consumers Bar Chart (right, `v` toggles Battery Flow)
-        if body_h >= 24:
-            in_h, batt_h = 6, 7
-        else:
-            in_h = 5
-            batt_h = 6 if body_h >= 20 else 5
-        if state.is_desktop:
-            batt_h = 5
+        in_h = 6 if body_h >= 24 else 5
+        batt_h = 5 if state.is_desktop or body_h < 18 else 7
         # Extend the charging path only when there is room above the charts.
         bridge_h = 1 if state.is_desktop else max(1, min(3, body_h - 20))
         hero_h = in_h + bridge_h + batt_h
@@ -296,7 +333,8 @@ def _draw_cells(
     rows = []
     cells = battery.cell_voltages_mv
     if battery.temperature_c is not None:
-        rows.append(("Pack" if lang == "en" else "电池", f"{battery.temperature_c:.1f}°C", theme.accent))
+        label = "Pack" if lang == "en" else "电池"
+        rows.append((label if w >= 11 else "T", f"{battery.temperature_c:.1f}°C", theme.accent))
     if len(rows) + len(cells) <= h:
         for index, mv in enumerate(cells, 1):
             label = f"Cell {index}" if lang == "en" else f"电芯 {index}"
@@ -305,7 +343,7 @@ def _draw_cells(
         rows.append(("Min" if lang == "en" else "最低", f"{min(cells)/1000:.3f}V", theme.text))
         rows.append(("Max" if lang == "en" else "最高", f"{max(cells)/1000:.3f}V", theme.text))
     if len(rows) < h and battery.cell_spread_mv is not None:
-        rows.append(("ΔV" if lang == "en" else "压差", f"{battery.cell_spread_mv}mV", theme.accent))
+        rows.append(("ΔV" if lang == "en" or w < 11 else "压差", f"{battery.cell_spread_mv}mV", theme.accent))
     for idx in range(h):
         canvas.put_char(x - 2, y + idx, "│", fg=theme.border, dim=True)
     for row, (label, value, color) in enumerate(rows, y):
@@ -354,10 +392,20 @@ def _draw_hero_cards(
     extra_wire = extra * 3 // 5
     wire_w += extra_wire
     sys_w += (extra - extra_wire) // 2
+    # Give the terminal icon and a two-digit reading up to 26 columns.
+    # Use the connector space first on narrow screens.
+    min_left = _MIN_WITH_CELLS + 4 if b and b.cell_voltages_mv else _MIN_METERS_W + 4
+    extra_sys = max(0, min(26, w - min_left - 4) - sys_w)
+    sys_w += extra_sys
+    wire_w = max(4, min(max(8, wire_w - extra_sys), w - sys_w - min_left))
     left_w = w - wire_w - sys_w
-    if not state.is_desktop and left_w < 38:
-        left_w = 38
-        sys_w = max(20, w - wire_w - left_w)
+    # Below the usual 80-column minimum, give the two battery meters
+    # the full row if they would otherwise push SYSTEM off-screen.
+    stacked = not state.is_desktop and left_w < _MIN_METERS_W + 4
+    if stacked:
+        left_w = w // 2 + 2
+        sys_w = w - left_w - wire_w
+    battery_w = w if stacked else left_w
 
     x_left = x
     x_wire = x_left + left_w
@@ -369,9 +417,11 @@ def _draw_hero_cards(
 
     # SYSTEM card vertically centered beside the left stack
     meter_h = 7 if state.is_desktop or h >= 14 else 6
-    fan_rows = min(len(snap.fans), h - meter_h)
+    system_space = y_batt - y - 1 if stacked else h
+    meter_h = min(meter_h, system_space)
+    fan_rows = min(len(snap.fans), system_space - meter_h)
     sys_h = meter_h + fan_rows
-    y_sys = y + max(0, (h - sys_h) // 2)
+    y_sys = y if stacked else y + (h - sys_h) // 2
 
     # =========================================================================
     # Top-Left Unified Card: INPUT · ADAPTER · USB PD
@@ -431,10 +481,7 @@ def _draw_hero_cards(
     if state.is_desktop:
         _draw_desktop_input(canvas, inner_ix, y_in + 1, inner_iw, inner_ih, state)
     elif not is_conn or not c:
-        in_num = _fmt_big_watts(0.0, inner_iw, signed_plus=False)
-        canvas.draw_big_value(inner_ix, y_in + 1, inner_iw, in_num, unit="W", fg=theme.muted, unit_fg=theme.border)
-        if inner_ih >= 4:
-            canvas.put_centered(inner_ix, y_in + 4, inner_iw, "──┤  ├ · · ·", fg=theme.border, dim=True)
+        _draw_power_meter(canvas, inner_ix, y_in + 1, inner_iw, 0.0, _PLUG, theme.muted, theme)
     else:
         has_va = bool(
             (t and (t.system_voltage_in_v is not None or t.system_current_in_a is not None))
@@ -447,12 +494,14 @@ def _draw_hero_cards(
         if show_pd and show_va:
             min_pd = 25 if len(profiles) >= 5 else 20
             max_pd = 32 if len(profiles) >= 5 else 28
-            watt_w = max(18, min(22, int(inner_iw * 0.29)))
+            watt_w = max(21, min(24, int(inner_iw * 0.33)))
             pd_w = max(min_pd, min(max_pd, int(inner_iw * (0.36 if len(profiles) >= 5 else 0.32))))
+            # Preserve 15 cells for volts/amps plus the two dividers.
+            pd_w = min(pd_w, inner_iw - watt_w - 21)
             div1_x = inner_ix + watt_w + 1
             va_x = div1_x + 2
             div2_x = inner_ix + inner_iw - pd_w - 2
-            va_w = max(16, div2_x - 1 - va_x)
+            va_w = div2_x - 1 - va_x
             pd_x = div2_x + 2
         elif show_pd:
             pd_w = max(24, min(32, int(inner_iw * 0.45)))
@@ -462,7 +511,7 @@ def _draw_hero_cards(
             div1_x = va_x = -1
             va_w = 0
         elif show_va:
-            watt_w = max(18, min(24, int(inner_iw * 0.44)))
+            watt_w = max(21, min(24, int(inner_iw * 0.46)))
             div1_x = inner_ix + watt_w + 1
             va_x = div1_x + 2
             va_w = max(14, inner_ix + inner_iw - va_x)
@@ -474,9 +523,8 @@ def _draw_hero_cards(
             va_w = pd_w = 0
 
         # Zone 1: Big rounded Input Wattage (or — W on Intel Macs without PowerTelemetryData)
-        in_num = _fmt_big_watts(in_live_w, watt_w, signed_plus=False)
         in_num_fg = theme.muted if in_live_w is None else in_fg
-        canvas.draw_big_value(inner_ix, y_in + 1, watt_w, in_num, unit="W", fg=in_num_fg, unit_fg=theme.muted)
+        _draw_power_meter(canvas, inner_ix, y_in + 1, watt_w, in_live_w, _PLUG, in_num_fg, theme)
         if inner_ih >= 4:
             if c.manufacturer:
                 sub_lbl = c.manufacturer
@@ -526,7 +574,7 @@ def _draw_hero_cards(
     # =========================================================================
     # Vertical Connector: INPUT ──▼──▶ BATTERY
     # =========================================================================
-    vx = x_left + left_w // 2
+    vx = x_left + battery_w // 2
     if net_w is not None and net_w > 0.1:
         canvas.put_char(vx, y_in + in_h - 1, "┬", fg=theme.good, bold=True)
         bridge_h = y_batt - y_bridge
@@ -534,8 +582,8 @@ def _draw_hero_cards(
             pulse = not state.paused and state.anim_frame % (bridge_h + 1) == i
             canvas.put_char(vx, y_bridge + i, "●" if pulse else "┃", fg=theme.good, bold=True)
         chg_lbl = f"CHG +{net_w:.1f}W" if s.lang == "en" else f"充入 +{net_w:.1f}W"
-        canvas.put_text(vx + 2, y_bridge + bridge_h // 2, chg_lbl, fg=theme.good, bold=True,
-                        max_width=x_left + left_w - vx - 2)
+        label_x = vx - text_width(chg_lbl) - 1 if stacked else vx + 2
+        canvas.put_text(label_x, y_bridge + bridge_h // 2, chg_lbl, fg=theme.good, bold=True)
     elif b:
         for row in range(y_bridge, y_batt):
             canvas.put_char(vx, row, "┆", fg=theme.muted)
@@ -543,7 +591,7 @@ def _draw_hero_cards(
     # =========================================================================
     # Bottom-Left Unified Card: BATTERY (% │ ±W + HP + V/A + CUR/MAX/DSN)
     # =========================================================================
-    _draw_battery_card(canvas, x_left, y_batt, left_w, batt_h, state)
+    _draw_battery_card(canvas, x_left, y_batt, battery_w, batt_h, state)
 
     # =========================================================================
     # Right Card: SYSTEM LOAD WATTS
@@ -567,9 +615,9 @@ def _draw_hero_cards(
         right_fg=theme.muted,
         rounded=True,
     )
-    load_num = _fmt_big_watts(load_w, sys_w - 4, signed_plus=False)
     load_fg = theme.muted if load_w is None else theme.load
-    canvas.draw_big_value(x_sys + 2, y_sys + 1, sys_w - 4, load_num, unit="W", fg=load_fg, unit_fg=theme.muted)
+    meter_w = sys_w - 3 if sys_w == 21 else sys_w - 4
+    _draw_power_meter(canvas, x_sys + 2, y_sys + 1, meter_w, load_w, _TERMINAL, load_fg, theme)
 
     if state.is_desktop and load_w is None:
         sys_frac = 0.0
@@ -590,10 +638,11 @@ def _draw_hero_cards(
     if meter_h >= 7:
         canvas.draw_hbar_gradient(x_sys + 2, y_sys + 4, sys_w - 4, sys_frac, start_fg=theme.load_dim, end_fg=theme.load, track_fg=theme.track)
     sub_y = y_sys + meter_h - 2
-    if not snap.is_waiting_smc and (snap.components.cpu_w is not None or snap.components.gpu_w is not None):
-        _draw_components(canvas, x_sys + 1, sub_y, sys_w - 2, snap.components, theme)
-    else:
-        canvas.put_centered(x_sys + 2, sub_y, sys_w - 4, sys_sub, fg=theme.muted)
+    if meter_h >= 6:
+        if not snap.is_waiting_smc and (snap.components.cpu_w is not None or snap.components.gpu_w is not None):
+            _draw_components(canvas, x_sys + 1, sub_y, sys_w - 2, snap.components, theme)
+        else:
+            canvas.put_centered(x_sys + 2, sub_y, sys_w - 4, sys_sub, fg=theme.muted)
 
     # Grow within the existing top tier. RPM uses its own scale per fan.
     fan_x, fan_w = x_sys + 2, sys_w - 4
@@ -617,7 +666,7 @@ def _draw_hero_cards(
     # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
     # =========================================================================
     y_in_out = y_in + (in_h - 1) // 2
-    y_sys_in_top = y_sys + sys_h // 3
+    y_sys_in_top = y_in_out if stacked else y_sys + sys_h // 3
     # Match the power balance chart without copying a missing meter's fallback.
     direct_w = min(t.system_power_in_w or 0.0, t.system_load_w or 0.0) if t else None
     if direct_sys:
@@ -640,6 +689,14 @@ def _draw_hero_cards(
     if state.is_desktop:
         return
 
+    if stacked:
+        col = x_sys + sys_w // 2
+        for row in range(y_sys + sys_h, y_batt):
+            canvas.put_char(col, row, "┃" if batt_out else "┆", fg=theme.warn if batt_out else theme.border)
+        if batt_out:
+            canvas.put_char(col, y_sys + sys_h - 1, "▲", fg=theme.warn)
+        return
+
     y_batt_out = y_batt + batt_h // 2
     y_sys_in_bot = y_sys + sys_h - 1 - sys_h // 3
     if batt_out:
@@ -658,6 +715,65 @@ def _draw_hero_cards(
         label=("BATTERY" if wire_w >= 36 else "PWR") if s.lang == "en" else "供电",
         watts=abs(net_w) if net_w is not None else None,
     )
+
+
+def _draw_charge_level(
+    canvas: Canvas, x: int, y: int, w: int, percent: Optional[float], theme: Theme,
+) -> None:
+    level = max(0, min(100, percent)) if percent is not None else None
+    value = f"{level:.0f}" if level is not None else "—"
+    color = level_color(level, theme)
+    number_w = big_value_width(value, "%")
+    if w < number_w + 9:
+        number_w = big_value_width(value, "%", tight=True)
+
+    # Keep the icon compact even in very wide terminals. Center the whole
+    # group so neither the digits nor their unit can overlap the battery.
+    body_w = min(7, w - number_w - 2)
+    if body_w >= 4 and level is not None:
+        x += (w - number_w - body_w - 2) // 2
+        filled = round(body_w * level / 100)
+        for row, block in enumerate(("▄", "█", "▀")):
+            canvas.put_text(x, y + row, block * filled, fg=color)
+            # Solid track in color, shaded empty cells in --no-color.
+            empty = "░" if row == 1 else block
+            canvas.put_text(x + filled, y + row, empty * (body_w - filled),
+                            fg=theme.border, bg=theme.border if row == 1 else None)
+        canvas.put_char(x + body_w, y + 1, "▌", fg=theme.muted)
+        x += body_w + 2
+        w = number_w
+    canvas.draw_big_value(x, y, w, value, unit="%", fg=color, unit_fg=theme.muted)
+
+
+def _draw_battery_details(
+    canvas: Canvas, x: int, y: int, w: int, watts_x: int, watts_w: int,
+    b: BatteryMetrics, theme: Theme,
+) -> None:
+    current, maximum = b.raw_current_capacity_mah, b.raw_max_capacity_mah
+    if current is not None or maximum is not None:
+        capacity = f"{current if current is not None else '—'}/{maximum if maximum is not None else '—'}"
+        space = " " if len(capacity) + 4 <= w else ""
+        canvas.put_centered(x, y, w, f"{capacity}{space}mAh", fg=theme.text)
+
+    hp = b.health_percent
+    cycles = f"{b.cycle_count} cyc" if b.cycle_count is not None else ""
+    health = f"{hp:.1f}%" if hp is not None else "—"
+    if hp is not None and len(health + cycles) + 4 > w:
+        health = f"{hp:.0f}%"
+    sep = " · " if len(health + cycles) + 6 <= w else " "
+    suffix = sep + cycles if cycles else ""
+    cx = x + max(0, (w - len(health + suffix) - 3) // 2)
+    cx += canvas.put_text(cx, y + 1, "HP ", fg=theme.muted)
+    cx += canvas.put_text(cx, y + 1, health, fg=health_color(hp, theme), bold=True)
+    canvas.put_text(cx, y + 1, suffix, fg=theme.muted, max_width=x + w - cx)
+
+    voltage = f"{b.voltage_v:.2f}V" if b.voltage_v is not None else "—V"
+    amps = f"{b.current_a:+.2f}A" if b.current_a is not None else "—A"
+    sep = " · " if len(voltage + amps) + 3 <= watts_w else " "
+    cx = watts_x + max(0, (watts_w - len(voltage + sep + amps)) // 2)
+    cx += canvas.put_text(cx, y, voltage, fg=theme.text, bold=True)
+    cx += canvas.put_text(cx, y, sep, fg=theme.muted)
+    canvas.put_text(cx, y, amps, fg=net_power_color(b.net_power_w, theme), bold=True)
 
 
 def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, batt_h: int, state: DashboardState) -> None:
@@ -683,12 +799,8 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
     net_w = b.net_power_w
     batt_in = (net_w or 0.0) > 0.1
     batt_out = (net_w or 0.0) < -0.1
-    pct = b.level_percent
-    frac = max(0.0, min(1.0, (pct or 0.0) / 100.0))
-    _c_start, c_end = level_colors(pct, snap.status, theme)
     s_col = status_color(snap.status, theme)
     net_c = net_power_color(net_w, theme)
-    pct_num = "100" if (pct is not None and pct >= 99.95) else (f"{pct:.0f}" if pct is not None else "—")
 
     reason = snap.charge_reason
     if snap.is_waiting_smc:
@@ -710,7 +822,7 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
         batt_border = theme.warn
     else:
         batt_title = "BATTERY · IDLE" if s.lang == "en" else "电池 · 待机"
-        batt_border = c_end if frac > 0.2 else theme.danger
+        batt_border = level_color(b.level_percent, theme)
 
     if b.estimated_minutes is not None:
         eta_tag = format_duration(b.estimated_minutes, s.hours_unit, s.minutes_unit)
@@ -724,7 +836,7 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
     inner_bx = x_left + 2
     inner_bw = max(10, left_w - 4)
     inner_bh = max(3, batt_h - 2)
-    show_cells = bool(b.cell_voltages_mv) and inner_bw >= 43
+    show_cells = bool(b.cell_voltages_mv) and inner_bw >= _MIN_WITH_CELLS
     device = b.device_name if left_w >= 54 or not eta_tag else None
     temp = f"{b.temperature_c:.1f}°C" if not show_cells and b.temperature_c is not None else None
     # Leave the middle column clear for the incoming charge arrow. Drop the
@@ -755,81 +867,36 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
         canvas.put_char(vx, y_batt, "▼", fg=theme.good, bold=True)
 
     if show_cells:
-        cell_w = 14 if inner_bw >= 67 else 12
+        cell_w = 14 if inner_bw >= 67 else min(11, inner_bw - _MIN_METERS_W - 3)
         _draw_cells(canvas, inner_bx + inner_bw - cell_w, y_batt + 1, cell_w, inner_bh, b, theme, s.lang)
         inner_bw -= cell_w + 3
 
-    has_cap = bool(b.design_capacity_mah and b.raw_max_capacity_mah and b.raw_current_capacity_mah)
-    show_cap = has_cap and inner_bw >= (47 if show_cells else 62) and inner_bh >= 4
-    if show_cap:
-        cap_w = max(18, min(22, int(inner_bw * 0.30)))
-        cap_div_x = inner_bx + inner_bw - cap_w - 2
-        main_w = cap_div_x - 1 - inner_bx
-        cap_x = cap_div_x + 2
-    else:
-        main_w = inner_bw
-        cap_div_x = cap_x = -1
-        cap_w = 0
-
-    # Left Main Zone: Big % │ Big ±W
-    pct_zone_w = max(13, int(main_w * 0.43))
-    div_x = inner_bx + pct_zone_w
-    watt_zone_x = div_x + 2
-    watt_zone_w = max(10, inner_bx + main_w - watt_zone_x)
-
-    canvas.draw_big_value(inner_bx, y_batt + 1, pct_zone_w - 1, pct_num, unit="%", fg=c_end, unit_fg=theme.muted)
-    for dy in range(3):
-        canvas.put_char(div_x, y_batt + 1 + dy, "│", fg=theme.border, dim=True)
-    net_num = _fmt_big_watts(net_w, watt_zone_w, signed_plus=True)
-    canvas.draw_big_value(watt_zone_x, y_batt + 1, watt_zone_w, net_num, unit="W", fg=net_c, unit_fg=theme.muted)
-
-    # Row +4 & +5: Health (HP) gauge + Volt/Curr + mAh/Cycles
-    hp = b.health_percent
+    # Preserve space for the signed wattmeter and the charge level before
+    # adding the optional comparison with design capacity.
+    cap_budget = inner_bw - _MIN_METERS_W - 3
+    cap_w = 0
+    if (cap_budget >= 10 and inner_bh >= 5 and b.design_capacity_mah
+            and b.raw_max_capacity_mah and b.raw_current_capacity_mah is not None):
+        cap_w = min(22, cap_budget, int(inner_bw * 0.30))
+    main_w = inner_bw - (cap_w + 3 if cap_w else 0)
+    net_num = _fmt_big_watts(net_w, main_w - 3 - _MIN_LEVEL_W, signed_plus=True)
+    net_min = max(_MIN_VA_W, big_value_width(net_num, "W", tight=True))
+    level_min = _FULL_LEVEL_W if (b.level_percent or 0) >= 99.5 else _MIN_LEVEL_W
+    level_w = min(main_w - 3 - net_min, max(level_min, (main_w - 2) // 2))
+    watt_x = inner_bx + level_w + 3
+    watt_w = main_w - level_w - 3
+    meter_y = y_batt + 1
+    for row in range(inner_bh):
+        canvas.put_char(watt_x - 2, meter_y + row, "│", fg=theme.border, dim=True)
+    _draw_charge_level(canvas, inner_bx, meter_y, level_w, b.level_percent, theme)
+    canvas.draw_big_value(watt_x, meter_y, watt_w, net_num, unit="W", fg=net_c, unit_fg=theme.muted)
     if inner_bh >= 5:
-        hp_txt = f"{hp:.1f}%" if hp is not None else "—"
-        hp_c = theme.good if (hp is None or hp >= 80) else theme.warn
-        hp_dim = theme.good_dim if (hp is None or hp >= 80) else theme.warn_dim
-        _draw_labeled_gauge(canvas, inner_bx, y_batt + 4, main_w, "HP", (hp or 0.0) / 100.0, hp_txt, hp_dim, hp_c, theme)
+        _draw_battery_details(canvas, inner_bx, meter_y + 3, level_w, watt_x, watt_w, b, theme)
 
-        # Row +5: Volt · Curr (left) | mAh · cyc (right)
-        ey = y_batt + 5
-        v_s = f"{b.voltage_v:.2f}V" if b.voltage_v is not None else "—V"
-        a_s = f"{b.current_a:+.2f}A" if b.current_a is not None else "—A"
-        cx = inner_bx
-        cx += canvas.put_text(cx, ey, v_s, fg=theme.text, bold=True)
-        cx += canvas.put_text(cx, ey, " · ", fg=theme.muted)
-        cx += canvas.put_text(cx, ey, a_s, fg=net_c, bold=True)
-
-        rem_w = max(0, inner_bx + main_w - cx - 2)
-        mah_s = f"{b.raw_current_capacity_mah}/{b.raw_max_capacity_mah}mAh" if (b.raw_current_capacity_mah and b.raw_max_capacity_mah) else ""
-        cyc_s = f"{b.cycle_count} cyc" if b.cycle_count is not None else ""
-        full_right = " · ".join(p for p in (mah_s, cyc_s) if p)
-        if full_right and text_width(full_right) <= rem_w:
-            canvas.put_right(inner_bx, ey, main_w, full_right, fg=theme.muted)
-        elif cyc_s and text_width(cyc_s) <= rem_w:
-            canvas.put_right(inner_bx, ey, main_w, cyc_s, fg=theme.muted)
-    elif inner_bh == 4:
-        # Compact 1-line summary (80x24): HP · Volt · Curr | cyc
-        ey = y_batt + 4
-        cx = inner_bx
-        if hp is not None:
-            hp_c = theme.good if hp >= 80 else theme.warn
-            cx += canvas.put_text(cx, ey, "HP ", fg=theme.muted)
-            cx += canvas.put_text(cx, ey, f"{hp:.0f}%", fg=hp_c, bold=True)
-            cx += canvas.put_text(cx, ey, " · ", fg=theme.muted)
-        v_s = f"{b.voltage_v:.2f}V" if b.voltage_v is not None else "—V"
-        a_s = f"{b.current_a:+.2f}A" if b.current_a is not None else "—A"
-        cx += canvas.put_text(cx, ey, v_s, fg=theme.text, bold=True)
-        cx += canvas.put_text(cx, ey, " · ", fg=theme.muted)
-        cx += canvas.put_text(cx, ey, a_s, fg=net_c, bold=True)
-        cyc_s = f"{b.cycle_count} cyc" if b.cycle_count is not None else ""
-        if cyc_s and text_width(cyc_s) + 2 <= max(0, inner_bx + main_w - cx):
-            canvas.put_right(inner_bx, ey, main_w, cyc_s, fg=theme.muted)
-
-    # Right Zone: 3-pillar Capacity Tank (CUR / MAX / DSN Ah)
-    if show_cap and b.design_capacity_mah and b.raw_max_capacity_mah and b.raw_current_capacity_mah:
-        for r in range(inner_bh):
-            canvas.put_char(cap_div_x, y_batt + 1 + r, "│", fg=theme.border, dim=True)
+    if cap_w:
+        cap_x = inner_bx + main_w + 3
+        for row in range(inner_bh):
+            canvas.put_char(cap_x - 2, meter_y + row, "│", fg=theme.border, dim=True)
         cur_c = theme.good if snap.status in (PowerStatus.CHARGING, PowerStatus.FULLY_CHARGED) else theme.warn
         cur_dim = theme.good_dim if snap.status in (PowerStatus.CHARGING, PowerStatus.FULLY_CHARGED) else theme.warn_dim
         bars = [
@@ -837,7 +904,7 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
             ("MAX", b.raw_max_capacity_mah, theme.accent, theme.accent_dim),
             ("DSN", b.design_capacity_mah, lerp_color(theme.border, theme.muted, 0.35), lerp_color(theme.border, theme.muted, 0.35)),
         ]
-        _draw_capacity_pillars(canvas, cap_x, y_batt + 1, cap_w, inner_bh, bars, b.design_capacity_mah, theme)
+        _draw_capacity_chart(canvas, cap_x, y_batt + 1, cap_w, inner_bh, bars, b.design_capacity_mah, theme)
 
 
 def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState) -> None:
@@ -1296,7 +1363,7 @@ def _draw_usb_pd_pillars(
         cur_x += slot_w
 
 
-def _draw_capacity_pillars(
+def _draw_capacity_chart(
     canvas: Canvas,
     x: int,
     y: int,
@@ -1308,6 +1375,16 @@ def _draw_capacity_pillars(
 ) -> None:
     if h < 3 or w < 10:
         return
+    if w < 18:
+        # A vertical layout would run adjacent Ah labels together.
+        for idx, (label, val, color, dim) in enumerate(bars):
+            row = y + 2 * idx
+            canvas.put_text(x, row, label, fg=theme.muted)
+            canvas.put_right(x, row, w, f"{val / 1000:.1f}Ah", fg=color if idx == 0 else theme.text)
+            if idx < 2:
+                canvas.draw_hbar_gradient(x, row + 1, w, val / max_val, dim, color, theme.track)
+        return
+
     n = len(bars)
     slot_w = w // n
     extra = w - slot_w * n
@@ -1340,7 +1417,7 @@ def _draw_labeled_gauge(
     lbl_w = max(2, text_width(label))
     val_w = text_width(value_text)
     bar_x = x + lbl_w + 1
-    bar_w = max(4, w - lbl_w - val_w - 2)
+    bar_w = max(1, w - lbl_w - val_w - 2)
     canvas.put_text(x, y, label, fg=theme.muted, bold=True)
     canvas.draw_hbar_gradient(bar_x, y, bar_w, fraction, start_fg=start_fg, end_fg=end_fg, track_fg=theme.track)
     canvas.put_right(x, y, w, value_text, fg=theme.text, bold=True)
@@ -1358,8 +1435,7 @@ def _draw_desktop_input(canvas: Canvas, x: int, y: int, w: int, h: int, state: D
     show_va = bool(voltage or current) and w >= 34
     show_stats = bool(state.history and watts) and w >= (58 if show_va else 40)
     watt_w = min(22, w // 2) if show_va or show_stats else w
-    canvas.draw_big_value(x, y, watt_w, _fmt_big_watts(watts, watt_w), unit="W",
-                          fg=theme.accent if watts else theme.muted, unit_fg=theme.muted)
+    _draw_power_meter(canvas, x, y, watt_w, watts, _PLUG, theme.accent if watts else theme.muted, theme)
     if h >= 4:
         label = f"{watts:.2f}W" if watts else s.not_available
         canvas.put_centered(x, y + 3, watt_w, label, fg=theme.muted)

@@ -20,48 +20,46 @@ _H_PARTIALS = (" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
 _V_PARTIALS = (" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
 _CONTINUATION = "\x00"
 
-# Crisp 3-row continuous rounded vector digits (uniform stroke weight, seamless corners)
+
+# All meters use the same four-column numerals. The decimal point occupies
+# the normal inter-digit space, so the digits stay on the same grid.
 _BIG_GLYPHS: dict[str, tuple[str, str, str]] = {
-    "0": ("╭─╮", "│ │", "╰─╯"),
-    "1": (" ╮ ", " │ ", " ┴ "),
-    "2": ("──╮", "╭─╯", "╰──"),
-    "3": ("──╮", " ─┤", "──╯"),
-    "4": ("╷ ╷", "╰─┤", "  ╵"),
-    "5": ("╭──", "╰─╮", "──╯"),
-    "6": ("╭──", "├─╮", "╰─╯"),
-    "7": ("──╮", "  │", "  ╵"),
-    "8": ("╭─╮", "├─┤", "╰─╯"),
-    "9": ("╭─╮", "╰─┤", "──╯"),
-    ".": (" ", " ", "●"),
+    "0": ("╭──╮", "│  │", "╰──╯"),
+    "1": (" ╶╮ ", "  │ ", " ╶┴╴"),
+    "2": ("╭──╮", "╭──╯", "└──╴"),
+    "3": ("╶──╮", " ──┤", "╶──╯"),
+    "4": ("╷  ╷", "╰──┤", "   ╵"),
+    "5": ("┌──╴", "╰──╮", "╶──╯"),
+    "6": ("╭──╴", "├──╮", "╰──╯"),
+    "7": ("┌──╮", "   │", "   ╵"),
+    "8": ("╭──╮", "├──┤", "╰──╯"),
+    "9": ("╭──╮", "╰──┤", "╶──╯"),
+    ".": (" ", " ", "·"),
     "+": (" ", "┼", " "),
-    "-": ("  ", "──", "  "),
+    "-": (" ", "─", " "),
     "—": ("   ", "───", "   "),
 }
 
 
+def _big_rows(number_text: str) -> tuple[str, str, str]:
+    top = middle = bottom = ""
+    prev = ""
+    for ch in number_text:
+        gap = " " if prev and prev != "." and ch != "." else ""
+        a, b, c = _BIG_GLYPHS.get(ch, (" ", " ", ch))
+        top += gap + a
+        middle += gap + b
+        bottom += gap + c
+        prev = ch
+    return top, middle, bottom
+
+
 def big_value_width(number_text: str, unit: str = "", tight: bool = False) -> int:
+    """Measure a meter. Tight spacing only removes the space before its unit."""
     if not number_text:
         return 0
-    sep = 0 if tight else 1
-    total = 0
-    for idx, ch in enumerate(number_text):
-        glyph = _BIG_GLYPHS.get(ch)
-        w = len(glyph[0]) if glyph else 1
-        if idx > 0:
-            # Keep decimal point snug without wide gaps when tight
-            prev = number_text[idx - 1]
-            gap = 0 if (tight and (ch == "." or prev == ".")) else (1 if not tight else 1)
-            if ch == "." or prev == ".":
-                gap = 0 if tight else 1
-            elif prev in ("+", "-"):
-                gap = 1
-            else:
-                gap = sep if sep else 1
-            total += gap
-        total += w
-    if unit:
-        total += (1 if not tight else 0) + text_width(unit)
-    return total
+    width = text_width(_big_rows(number_text)[2])
+    return width + (text_width(unit) + int(not tight) if unit else 0)
 
 
 def char_width(ch: str) -> int:
@@ -381,45 +379,29 @@ class Canvas:
         unit_fg: Color = None,
         align: str = "center",
     ) -> None:
-        """Draws crisp 3-row heavy-line big digits with a baseline-aligned unit (e.g. '82' + '%', '70.5' + 'W')."""
-        tight = big_value_width(number_text, unit, tight=False) > width
+        """Draw a three-row meter with a baseline-aligned unit."""
+        tight = big_value_width(number_text, unit) > width
         total_w = big_value_width(number_text, unit, tight=tight)
         if total_w > width:
-            # Ultra-compact fallback if container is tiny
             label = f"{number_text}{unit}"
             if align == "left":
                 self.put_text(x, y + 1, label, fg=fg, bold=True, max_width=width)
+            elif align == "right":
+                self.put_right(x, y + 1, width, label, fg=fg, bold=True)
             else:
                 self.put_centered(x, y + 1, width, label, fg=fg, bold=True)
             return
 
-        if align == "left":
-            cx = x
-        elif align == "right":
-            cx = x + max(0, width - total_w)
-        else:
-            cx = x + max(0, (width - total_w) // 2)
+        if align == "right":
+            x += width - total_w
+        elif align != "left":
+            x += (width - total_w) // 2
 
-        for idx, ch in enumerate(number_text):
-            if idx > 0:
-                prev = number_text[idx - 1]
-                if tight and (ch == "." or prev == "."):
-                    pass
-                else:
-                    cx += 1
-            glyph = _BIG_GLYPHS.get(ch)
-            if glyph:
-                for row_i in range(3):
-                    self.put_text(cx, y + row_i, glyph[row_i], fg=fg, bold=True)
-                cx += len(glyph[0])
-            else:
-                self.put_text(cx, y + 2, ch, fg=fg, bold=True)
-                cx += 1
-
+        for row, line in enumerate(_big_rows(number_text)):
+            self.put_text(x, y + row, line, fg=fg, bold=True)
         if unit:
-            if not tight:
-                cx += 1
-            self.put_text(cx, y + 2, unit, fg=unit_fg if unit_fg is not None else fg, bold=True)
+            self.put_text(x + total_w - text_width(unit), y + 2, unit,
+                          fg=unit_fg if unit_fg is not None else fg, bold=True)
 
     def draw_bidirectional_bar(
         self,

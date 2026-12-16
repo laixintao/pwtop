@@ -5,9 +5,10 @@ from __future__ import annotations
 import plistlib
 import struct
 import unittest
+from dataclasses import replace
 
 from pwtop.app import PwtopApp
-from pwtop.canvas import BrailleCanvas, Canvas, text_width, truncate_text
+from pwtop.canvas import BrailleCanvas, Canvas, big_value_width, text_width, truncate_text
 from pwtop.i18n import Strings
 from pwtop.smc import _decode_sensor
 from pwtop.telemetry import (
@@ -359,6 +360,95 @@ PID    COMMAND          %CPU POWER
 
 
 class TestCanvasAndDashboard(unittest.TestCase):
+    def test_big_digits_do_not_change_with_meter_width(self) -> None:
+        for digit in "0123456789":
+            self.assertEqual(big_value_width(digit), 4)
+        for value in ("10.1", "21.4", "62.7", "89.5"):
+            width = big_value_width(value)
+            reference = Canvas(width, 3)
+            reference.draw_big_value(0, 0, width, value)
+            expected = reference.render_ansi(truecolor=False, full_screen=False).splitlines()
+            snap = DemoTelemetryProvider.make_snapshot(DemoScenario.ON_BATTERY)
+            snap = replace(
+                snap, battery=replace(snap.battery, net_power_w=-float(value)),
+                telemetry=replace(snap.telemetry, system_load_mw=round(float(value) * 1000)),
+            )
+            state = DashboardState(snap, [], THEMES[0], Strings("en"))
+            for w in (52, 67, 68, 80, 84, 95, 112, 128, 254):
+                with self.subTest(value=value, width=w):
+                    rows = render_dashboard(w, 34, state).render_ansi(truecolor=False, full_screen=False).splitlines()
+                    for title in (" SYSTEM ", " BATTERY · "):
+                        top = next(i for i, row in enumerate(rows) if title in row) + 1
+                        # Align on the decimal to compare all three rows, excluding sign and unit.
+                        x = rows[top + 2].index("·", rows[top - 1].index(title)) - big_value_width(value[:2])
+                        self.assertEqual([row[x:x + width] for row in rows[top:top + 3]], expected)
+
+    def test_meter_glyphs_and_decimal_fit_the_measured_width(self) -> None:
+        for value, unit in (("0123456789", "%"), ("100", "%"), ("-18.9", "W"), ("+62.7", "W")):
+            for tight in (False, True):
+                with self.subTest(value=value, tight=tight):
+                    width = big_value_width(value, unit, tight)
+                    canvas = Canvas(width + 2, 3)
+                    canvas.fill_rect(0, 0, width + 2, 3, ch="#")
+                    canvas.draw_big_value(1, 0, width, value, unit)
+                    rows = canvas.render_ansi(truecolor=False, full_screen=False).splitlines()
+                    for row in rows:
+                        self.assertEqual(row[0] + row[-1], "##")
+                        self.assertNotIn("#", row[1:1 + big_value_width(value, tight=tight)])
+                    self.assertEqual(rows[2][-2], unit)
+                    self.assertEqual(rows[2].count("·"), value.count("."))
+                    self.assertNotIn("●", "".join(rows))
+                    self.assertNotIn("·", rows[0] + rows[1])
+
+    def test_battery_readings_stay_with_their_meters(self) -> None:
+        for scenario in (DemoScenario.ON_BATTERY, DemoScenario.FAST_CHARGING, DemoScenario.FULLY_CHARGED):
+            snap = DemoTelemetryProvider.make_snapshot(scenario)
+            b = snap.battery
+            assert b is not None
+            for w, h in ((80, 24), (95, 34), (112, 34), (128, 34), (254, 34)):
+                with self.subTest(scenario=scenario, width=w):
+                    state = DashboardState(snap, [], THEMES[0], Strings("en"))
+                    rows = render_dashboard(w, h, state).render_ansi(truecolor=False, full_screen=False).splitlines()
+                    top = next(i for i, row in enumerate(rows) if " BATTERY · " in row)
+                    self.assertIn("╻ ╻", rows[2])
+                    self.assertTrue(any(">_" in row for row in rows[:top]))
+                    # The fill reaches both edges. No inset spaces or extra frame.
+                    start = rows[top + 1].index("▄")
+                    end = rows[top + 2].index("▌")
+                    body = end - start
+                    self.assertGreaterEqual(body, 4)
+                    self.assertEqual(rows[top + 1][start:end], "▄" * body)
+                    self.assertEqual(rows[top + 3][start:end], "▀" * body)
+                    filled = round(body * b.level_percent / 100)
+                    self.assertEqual(rows[top + 2][start:end], "█" * filled + "░" * (body - filled))
+                    level, watts = rows[top + 4].split("│")[1:3]
+                    self.assertIn(f"{b.raw_current_capacity_mah}/{b.raw_max_capacity_mah} mAh", level)
+                    self.assertIn(f"{b.voltage_v:.2f}V", watts)
+                    self.assertIn(f"{b.current_a:+.2f}A", watts)
+                    level, watts = rows[top + 5].split("│")[1:3]
+                    self.assertIn("168 cyc", level)
+                    self.assertIn(f"HP {b.health_percent:.1f}%", level)
+                    self.assertNotIn("mA", watts)
+                    self.assertLessEqual(body, 7)
+                    self.assertIn("%", rows[top + 3].split("│")[1])
+                    self.assertIn("W", rows[top + 3].split("│")[2])
+
+    def test_zero_capacity_and_independent_health_color(self) -> None:
+        theme = THEMES[0]
+        for maximum, color in ((8000, theme.good), (6000, theme.warn), (5999, theme.danger)):
+            snap = parse_battery_dict({
+                "CurrentCapacity": 0, "MaxCapacity": 100, "CycleCount": 0,
+                "AppleRawCurrentCapacity": 0,
+                "BatteryData": {"AppleRawMaxCapacity": maximum, "DesignCapacity": 10000},
+            }, "Mac")
+            canvas = render_dashboard(95, 34, DashboardState(snap, [], theme, Strings("en")))
+            rows = canvas.render_ansi(truecolor=False, full_screen=False).splitlines()
+            y = next(i for i, row in enumerate(rows) if "HP " in row)
+            self.assertIn(f"0/{maximum} mAh", rows[y - 1])
+            self.assertIn("0 cyc", rows[y])
+            self.assertEqual(canvas.grid[y][rows[y].index("HP ") + 3].fg, color)
+            self.assertIn(theme.danger, [cell.fg for cell in canvas.grid[y - 4]])
+
     def test_desktop_demo_cycle_and_controls(self) -> None:
         provider = DemoTelemetryProvider(DemoScenario.FULLY_CHARGED, initial_step=58)
         app = PwtopApp(provider=provider, is_demo=True, preload_demo_history=True)
