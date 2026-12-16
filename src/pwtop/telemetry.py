@@ -498,7 +498,9 @@ def parse_battery_dict(
     else:
         estimated_minutes = None
 
-    raw_cur_cap = _opt_int(battery_dict.get("AppleRawCurrentCapacity")) or _opt_int(bdata.get("AppleRawCurrentCapacity"))
+    raw_cur_cap = _opt_int(battery_dict.get("AppleRawCurrentCapacity"))
+    if raw_cur_cap is None:
+        raw_cur_cap = _opt_int(bdata.get("AppleRawCurrentCapacity"))
     raw_max_cap = _opt_int(battery_dict.get("AppleRawMaxCapacity")) or _opt_int(bdata.get("AppleRawMaxCapacity"))
     design_cap = _opt_int(battery_dict.get("DesignCapacity")) or _opt_int(bdata.get("DesignCapacity"))
     # Legacy Intel MacBooks (macOS 10.15-12) expose raw mAh directly in MaxCapacity/CurrentCapacity (>100)
