@@ -39,6 +39,10 @@ class Strings:
         return self._t("实时", "LIVE")
 
     @property
+    def replay_badge(self) -> str:
+        return self._t("回放", "REPLAY")
+
+    @property
     def not_available(self) -> str:
         return self._t("不可用", "N/A")
 
@@ -293,7 +297,8 @@ class Strings:
             ("r", self._t("立即刷新遥测数据", "Force immediate refresh")),
             ("Space / p", self._t("暂停 / 恢复自动刷新", "Pause / resume polling")),
             ("1 / 2 / 5", self._t("切换刷新间隔 (1s / 2s / 5s)", "Set refresh interval (1s / 2s / 5s)")),
-            ("+ / -", self._t("微调刷新间隔", "Increase / decrease interval")),
+            ("← / →", self._t("逐点回放，按 0 返回实时", "Step through samples, 0 returns to live")),
+            ("+ / -", self._t("放大 / 缩小时间轴", "Zoom in / out on the time axis")),
             ("g", self._t("切换功率图 (全部/输入/负载/电池)", "Cycle charts (All / Input / Load / Battery)")),
             ("v", self._t("切换耗电排行 / 电池净功率", "Toggle Top Consumers / Battery Flow")),
             ("c", self._t("复制纯文本报告到剪贴板", "Copy plain-text report to clipboard")),
@@ -309,6 +314,8 @@ class Strings:
             ("q", self._t("退出", "Quit")),
             ("r", self._t("刷新", "Refresh")),
             ("Space", self._t("暂停", "Pause")),
+            ("←/→", self._t("回放", "Replay")),
+            ("+/-", self._t("缩放", "Zoom")),
             ("1/2/5", self._t("频率", "Rate")),
             ("g", self._t("曲线", "Graph")),
             ("c", self._t("复制", "Copy")),

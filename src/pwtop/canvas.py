@@ -491,8 +491,11 @@ class BrailleCanvas:
             return
         cx, dx = divmod(px, 2)
         cy, dy = divmod(py, 4)
+        # A terminal cell has one foreground. Alternate the first and last
+        # strokes where lines coincide so neither series hides the other.
+        if not self.bits[cy][cx] or (cx // 2) % 2:
+            self.colors[cy][cx] = color
         self.bits[cy][cx] |= _BRAILLE_BITS[dy][dx]
-        self.colors[cy][cx] = color
 
     def draw_line(self, x0: int, y0: int, x1: int, y1: int, color: Color) -> None:
         dx = abs(x1 - x0)
