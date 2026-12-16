@@ -101,10 +101,6 @@ def _fmt_big_watts(val: Optional[float], max_inner_w: int, signed_plus: bool = F
     return f"{prefix}{mag:.0f}"
 
 
-_PLUG = (" ╻ ╻ ", "╭┸─┸╮", "╰─┰─╯")
-_TERMINAL = ("╭───╮", "│>_ │", "┷━━━┷")
-_PROMPT = ("  ", ">_", "  ")
-
 # Allow for a small battery and a space alongside the percentage.
 _MAX_BATTERY_BODY_W = 7
 _MIN_LEVEL_W = 6 + big_value_width("99", "%", tight=True)
@@ -117,22 +113,52 @@ _MAX_METERS_W = 2 * (_MAX_BATTERY_BODY_W + 2 + big_value_width("100", "%")) + 3
 _MIN_WITH_CELLS = _MIN_METERS_W + 3 + 9
 
 
+def _draw_plug(canvas: Canvas, x: int, y: int, w: int, color: Color, theme: Theme) -> None:
+    shadow = theme.border if color == theme.muted else theme.accent_dim
+    pins = color if color == theme.muted else theme.text
+    top, body, base = (" ▖ ▗ ", "▐███▌", " ▀█▀ ") if w == 5 else ("▗ ▖", "███", "▝█▘")
+    canvas.put_text(x, y, top, fg=pins)
+    shade = lerp_color(color, shadow, 0.5)
+    for col, ch in enumerate(body):
+        canvas.put_char(x + col, y + 1, ch, fg=lerp_color(color, shade, col / (w - 1)))
+    canvas.put_text(x, y + 2, base, fg=shade)
+
+
+def _draw_computer(canvas: Canvas, x: int, y: int, w: int, color: Color, theme: Theme) -> None:
+    if w == 2:
+        canvas.put_char(x, y + 1, "▗", fg=theme.accent)
+        canvas.put_char(x + 1, y + 1, "▐", fg=color)
+        return
+
+    # In the compact version the bezel shares the outer cells with the margins.
+    wide = w == 7
+    screen = x + (1 if wide else 0)
+    # ANSI themes can use the same color for the bezel and its shadow.
+    dark = theme.border if color in (theme.muted, theme.load_dim) else theme.load_dim
+    highlight = lerp_color(color, theme.text or (255, 255, 255), 0.3)
+    canvas.put_text(screen, y, "▄▄▄▄▄" if wide else "▗▄▄▄▖", fg=highlight)
+    canvas.put_text(screen, y + 1, "▌   ▐" if wide else "▐   ▌", fg=color, bg=dark if wide else None)
+    bars = "   " if color == theme.muted else "▂▅▃"
+    canvas.put_text(screen + 1, y + 1, bars, fg=theme.accent, bg=dark)
+    canvas.put_text(x, y + 2, "▀" * w, fg=color)
+    canvas.put_char(screen + 2, y + 2, "▀", fg=lerp_color(color, dark, 0.5))
+
+
 def _draw_power_meter(
     canvas: Canvas, x: int, y: int, w: int, watts: Optional[float],
-    icon: tuple[str, str, str], color: Color, theme: Theme,
+    color: Color, theme: Theme, *, system: bool = False,
 ) -> None:
     value = _fmt_big_watts(watts, w)
-    if icon == _TERMINAL and big_value_width(value, "W", tight=True) + len(icon[0]) + 1 > w:
-        icon = _PROMPT
-    icon_w = len(icon[0])
-    number_w = big_value_width(value, "W")
-    if icon_w + 1 + number_w > w:
-        number_w = big_value_width(value, "W", tight=True)
-    gap = min(2, w - icon_w - number_w)
-    if gap >= 1:
+    # Reserve the reading and one blank column before choosing an icon.
+    tight_w = big_value_width(value, "W", tight=True)
+    sizes = (7, 5, 2) if system else (5, 3)
+    icon_w = next((size for size in sizes if size + 1 + tight_w <= w), 0)
+    if icon_w:
+        number_w = min(big_value_width(value, "W"), w - icon_w - 1)
+        gap = min(2, w - icon_w - number_w)
         x += (w - icon_w - gap - number_w) // 2
-        for row, line in enumerate(icon):
-            canvas.put_text(x, y + row, line, fg=color)
+        draw_icon = _draw_computer if system else _draw_plug
+        draw_icon(canvas, x, y, icon_w, color, theme)
         x += icon_w + gap
         w = number_w
     canvas.draw_big_value(x, y, w, value, unit="W", fg=color, unit_fg=theme.muted)
@@ -401,7 +427,7 @@ def _draw_hero_cards(
     extra_wire = extra * 3 // 5
     wire_w += extra_wire
     sys_w += (extra - extra_wire) // 2
-    # Give the terminal icon and a two-digit reading up to 26 columns.
+    # Give the computer icon and a two-digit reading up to 26 columns.
     # Use the connector space first on narrow screens.
     min_left = _MIN_WITH_CELLS + 4 if b and b.cell_voltages_mv else _MIN_METERS_W + 4
     extra_sys = max(0, min(26, w - min_left - 4) - sys_w)
@@ -490,7 +516,7 @@ def _draw_hero_cards(
     if state.is_desktop:
         _draw_desktop_input(canvas, inner_ix, y_in + 1, inner_iw, inner_ih, state)
     elif not is_conn or not c:
-        _draw_power_meter(canvas, inner_ix, y_in + 1, inner_iw, 0.0, _PLUG, theme.muted, theme)
+        _draw_power_meter(canvas, inner_ix, y_in + 1, inner_iw, 0.0, theme.muted, theme)
     else:
         has_va = bool(
             (t and (t.system_voltage_in_v is not None or t.system_current_in_a is not None))
@@ -533,7 +559,7 @@ def _draw_hero_cards(
 
         # Zone 1: Big rounded Input Wattage (or — W on Intel Macs without PowerTelemetryData)
         in_num_fg = theme.muted if in_live_w is None else in_fg
-        _draw_power_meter(canvas, inner_ix, y_in + 1, watt_w, in_live_w, _PLUG, in_num_fg, theme)
+        _draw_power_meter(canvas, inner_ix, y_in + 1, watt_w, in_live_w, in_num_fg, theme)
         if inner_ih >= 4:
             if c.manufacturer:
                 sub_lbl = c.manufacturer
@@ -626,7 +652,7 @@ def _draw_hero_cards(
     )
     load_fg = theme.muted if load_w is None else theme.load
     meter_w = sys_w - 3 if sys_w == 21 else sys_w - 4
-    _draw_power_meter(canvas, x_sys + 2, y_sys + 1, meter_w, load_w, _TERMINAL, load_fg, theme)
+    _draw_power_meter(canvas, x_sys + 2, y_sys + 1, meter_w, load_w, load_fg, theme, system=True)
 
     if state.is_desktop and load_w is None:
         sys_frac = 0.0
@@ -1221,7 +1247,7 @@ def _draw_desktop_input(canvas: Canvas, x: int, y: int, w: int, h: int, state: D
     show_va = bool(voltage or current) and w >= 34
     show_stats = bool(state.history and watts) and w >= (58 if show_va else 40)
     watt_w = min(22, w // 2) if show_va or show_stats else w
-    _draw_power_meter(canvas, x, y, watt_w, watts, _PLUG, theme.accent if watts else theme.muted, theme)
+    _draw_power_meter(canvas, x, y, watt_w, watts, theme.accent if watts else theme.muted, theme)
     if h >= 4:
         label = f"{watts:.2f}W" if watts else s.not_available
         canvas.put_centered(x, y + 3, watt_w, label, fg=theme.muted)

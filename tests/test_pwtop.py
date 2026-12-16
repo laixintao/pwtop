@@ -400,6 +400,37 @@ class TestCanvasAndDashboard(unittest.TestCase):
                     self.assertNotIn("●", "".join(rows))
                     self.assertNotIn("·", rows[0] + rows[1])
 
+    def test_power_icons_fit_beside_the_readings(self) -> None:
+        for scenario, width, pins, screen in (
+            (DemoScenario.FAST_CHARGING, 80, "▖ ▗", "▗▐"),
+            (DemoScenario.MAC_MINI, 80, "▗ ▖", "▐▂▅▃▌"),
+            (DemoScenario.ON_BATTERY, 95, "▖ ▗", "▐▂▅▃▌"),
+            (DemoScenario.FAST_CHARGING, 154, "▖ ▗", "▌▂▅▃▐"),
+        ):
+            snap = DemoTelemetryProvider.make_snapshot(scenario)
+            for theme in THEMES:
+                with self.subTest(scenario=scenario, width=width, theme=theme.name):
+                    canvas = render_dashboard(width, 24, DashboardState(snap, [], theme, Strings("en")))
+                    rows = canvas.render_ansi(truecolor=False, full_screen=False).splitlines()
+                    plug = rows[2].index(pins)
+                    expected = theme.muted if scenario == DemoScenario.ON_BATTERY else theme.text
+                    self.assertEqual(canvas.grid[2][plug].fg, expected)
+                    system = next(i for i, row in enumerate(rows) if " SYSTEM " in row)
+                    icon = rows[system + 2].index(screen + " ")
+                    self.assertIn("W", rows[4].split("│")[1])
+                    self.assertIn("W", rows[system + 3][icon + len(screen):])
+
+    def test_plug_shrinks_or_hides_to_preserve_three_digit_wattage(self) -> None:
+        snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
+        snap = replace(snap, telemetry=replace(snap.telemetry, system_power_in_mw=123400))
+        state = DashboardState(snap, [], THEMES[0], Strings("en"))
+        for width, show_plug in ((80, False), (154, True)):
+            with self.subTest(width=width):
+                rows = render_dashboard(width, 34, state).render_ansi(truecolor=False, full_screen=False).splitlines()
+                self.assertEqual("▗ ▖" in rows[2], show_plug)
+                self.assertNotIn("▖ ▗", rows[2])
+                self.assertRegex(rows[4].split("│")[1], r"·   ╵ ?W *$")
+
     def test_battery_readings_stay_with_their_meters(self) -> None:
         for scenario in (DemoScenario.ON_BATTERY, DemoScenario.FAST_CHARGING, DemoScenario.FULLY_CHARGED):
             snap = DemoTelemetryProvider.make_snapshot(scenario)
@@ -410,8 +441,6 @@ class TestCanvasAndDashboard(unittest.TestCase):
                     state = DashboardState(snap, [], THEMES[0], Strings("en"))
                     rows = render_dashboard(w, h, state).render_ansi(truecolor=False, full_screen=False).splitlines()
                     top = next(i for i, row in enumerate(rows) if " BATTERY · " in row)
-                    self.assertIn("╻ ╻", rows[2])
-                    self.assertTrue(any(">_" in row for row in rows[:top]))
                     # The fill reaches both edges. No inset spaces or extra frame.
                     start = rows[top + 1].index("▄")
                     end = rows[top + 2].index("▌")
