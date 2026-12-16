@@ -401,11 +401,14 @@ class TestCanvasAndDashboard(unittest.TestCase):
                     self.assertNotIn("·", rows[0] + rows[1])
 
     def test_power_icons_fit_beside_the_readings(self) -> None:
-        for scenario, width, pins, screen in (
-            (DemoScenario.FAST_CHARGING, 80, "▖ ▗", "▗▐"),
-            (DemoScenario.MAC_MINI, 80, "▗ ▖", "▐▂▅▃▌"),
-            (DemoScenario.ON_BATTERY, 95, "▖ ▗", "▐▂▅▃▌"),
-            (DemoScenario.FAST_CHARGING, 154, "▖ ▗", "▌▂▅▃▐"),
+        small = ("▁▁", "╡╞", "▔▔")
+        compact = ("┳┻┻┻┳", "┫▐█▌┣", "┻┳┳┳┻")
+        full = ("╺┳┻┻┻┳╸", "╺┫▐█▌┣╸", "╺┻┳┳┳┻╸")
+        for scenario, width, pins, chip in (
+            (DemoScenario.FAST_CHARGING, 80, "▖ ▗", small),
+            (DemoScenario.MAC_MINI, 80, "▗ ▖", compact),
+            (DemoScenario.ON_BATTERY, 95, "▖ ▗", compact),
+            (DemoScenario.FAST_CHARGING, 154, "▖ ▗", full),
         ):
             snap = DemoTelemetryProvider.make_snapshot(scenario)
             for theme in THEMES:
@@ -416,9 +419,12 @@ class TestCanvasAndDashboard(unittest.TestCase):
                     expected = theme.muted if scenario == DemoScenario.ON_BATTERY else theme.text
                     self.assertEqual(canvas.grid[2][plug].fg, expected)
                     system = next(i for i, row in enumerate(rows) if " SYSTEM " in row)
-                    icon = rows[system + 2].index(screen + " ")
+                    icon = rows[system + 2].index(chip[1])
+                    end = icon + len(chip[1])
+                    for row, line in enumerate(chip, system + 1):
+                        self.assertEqual(rows[row][icon:end + 1], line + " ")
                     self.assertIn("W", rows[4].split("│")[1])
-                    self.assertIn("W", rows[system + 3][icon + len(screen):])
+                    self.assertIn("W", rows[system + 3][end:])
 
     def test_plug_shrinks_or_hides_to_preserve_three_digit_wattage(self) -> None:
         snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
