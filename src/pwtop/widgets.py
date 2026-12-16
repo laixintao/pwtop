@@ -49,6 +49,30 @@ class DashboardState:
     def is_desktop(self) -> bool:
         return self.snapshot is not None and self.snapshot.status == PowerStatus.NO_BATTERY
 
+    @property
+    def meter_split(self) -> tuple[Optional[float], Optional[float]]:
+        snap = self.snapshot
+        if snap is None:
+            return None, None
+        supply = snap.effective_input_w
+        load = snap.effective_system_load_w
+        net = snap.battery.net_power_w if snap.battery else None
+        if supply is None or load is None or net is None:
+            return load, net
+        return _display_split(supply, load, net)
+
+
+def _display_split(supply: float, load: float, net: float) -> tuple[float, float]:
+    """Round load and signed battery watts together only for a balanced sample."""
+    if not math.isclose(supply, load + net, rel_tol=0, abs_tol=1e-9):
+        return load, net
+    # Keep the input reading fixed. Give any spare tenth to the branch
+    # with the larger rounding error, leaving the raw sample untouched.
+    total, system, battery = round(supply, 1), round(load, 1), round(net, 1)
+    if abs(system - load) > abs(battery - net):
+        return round(total - battery, 1), battery
+    return system, round(total - system, 1)
+
 
 def status_color(status: PowerStatus, theme: Theme) -> Color:
     if status in (PowerStatus.CHARGING, PowerStatus.FULLY_CHARGED):
@@ -338,7 +362,7 @@ def _draw_stepped_pipe(
     if label:
         seg2_w = x_end - mid_x
         lbl_y = (y_to - 1) if y_from < y_to else (y_to + 1)
-        if watts is not None and watts > 0.1:
+        if watts is not None and watts >= 0.1:
             detail = f"{label}  {watts:.1f}W"
             if text_width(detail) + 2 <= seg2_w:
                 label = detail
@@ -420,6 +444,7 @@ def _draw_hero_cards(
     in_w = in_live_w or 0.0
     load_w = snap.effective_system_load_w
     net_w = b.net_power_w if b else None
+    meter_load, meter_net = state.meter_split
     rated_w = (c.reported_watts or 0.0) if (is_conn and c) else 0.0
     profiles = c.usb_pd_profiles if (is_conn and c) else ()
 
@@ -587,7 +612,7 @@ def _draw_hero_cards(
             if sub_lbl:
                 canvas.put_centered(inner_ix, y_in + 4, watt_w, truncate_text(sub_lbl, watt_w), fg=theme.muted)
 
-        # Zone 2: Live V / A Load Gauges + conversion loss
+        # Zone 2: Live V / A gauges and estimated adapter efficiency
         if show_va:
             for r in range(inner_ih):
                 canvas.put_char(div1_x, y_in + 1 + r, "│", fg=theme.border, dim=True)
@@ -605,13 +630,15 @@ def _draw_hero_cards(
             _draw_labeled_gauge(canvas, va_x, y_in + 2, va_w, "A", a_frac, a_txt, theme.accent_dim, theme.good if a_frac < 0.85 else theme.warn, theme)
 
             meta_y = y_in + 4 if inner_ih >= 4 else y_in + 3
-            meta_parts: list[str] = []
-            if t and t.adapter_efficiency_loss_w is not None and t.adapter_efficiency_loss_w > 0:
-                meta_parts.append(f"{s.efficiency_loss.lower()} {t.adapter_efficiency_loss_w:.2f}W")
-            if not meta_parts and c.negotiated_voltage_v and c.negotiated_current_a:
-                meta_parts.append(f"PD {c.negotiated_voltage_v:.0f}V×{c.negotiated_current_a:.1f}A")
-            if meta_parts:
-                canvas.put_text(va_x, meta_y, " · ".join(meta_parts), fg=theme.muted, max_width=va_w)
+            meta = ""
+            if t and t.adapter_efficiency is not None:
+                meta = f"{s.adapter_efficiency} ≈{t.adapter_efficiency:.0%}"
+                if text_width(meta) > va_w:
+                    meta = f"AC→DC ≈{t.adapter_efficiency:.0%}"
+            elif c.negotiated_voltage_v and c.negotiated_current_a:
+                meta = f"PD {c.negotiated_voltage_v:.0f}V×{c.negotiated_current_a:.1f}A"
+            if meta:
+                canvas.put_text(va_x, meta_y, meta, fg=theme.muted, max_width=va_w)
 
         # Zone 3: Ascending USB PD Pillar Chart
         if show_pd:
@@ -623,13 +650,13 @@ def _draw_hero_cards(
     # Vertical Connector: INPUT ──▼──▶ BATTERY
     # =========================================================================
     vx = x_left + battery_w // 2
-    if net_w is not None and net_w > 0.1:
+    if net_w is not None and net_w > 0.1 and meter_net is not None:
         canvas.put_char(vx, y_in + in_h - 1, "┬", fg=theme.good, bold=True)
         bridge_h = y_batt - y_bridge
         for i in range(bridge_h):
             pulse = not state.paused and state.anim_frame % (bridge_h + 1) == i
             canvas.put_char(vx, y_bridge + i, "●" if pulse else "┃", fg=theme.good, bold=True)
-        chg_lbl = f"CHG +{net_w:.1f}W" if s.lang == "en" else f"充入 +{net_w:.1f}W"
+        chg_lbl = f"CHG +{meter_net:.1f}W" if s.lang == "en" else f"充入 +{meter_net:.1f}W"
         label_x = vx - text_width(chg_lbl) - 1 if stacked else vx + 2
         canvas.put_text(label_x, y_bridge + bridge_h // 2, chg_lbl, fg=theme.good, bold=True)
     elif b:
@@ -639,7 +666,7 @@ def _draw_hero_cards(
     # =========================================================================
     # Bottom-Left Unified Card: BATTERY (% + mAh + HP │ ±W + V/A │ cells)
     # =========================================================================
-    _draw_battery_card(canvas, x_left, y_batt, battery_w, batt_h, state)
+    _draw_battery_card(canvas, x_left, y_batt, battery_w, batt_h, state, meter_net)
 
     # =========================================================================
     # Right Card: SYSTEM LOAD WATTS
@@ -666,7 +693,7 @@ def _draw_hero_cards(
     )
     load_fg = theme.muted if load_w is None else theme.load
     meter_w = sys_w - 3 if sys_w == 21 else sys_w - 4
-    _draw_power_meter(canvas, x_sys + 2, y_sys + 1 + top_gap, meter_w, load_w, load_fg, theme, system=True)
+    _draw_power_meter(canvas, x_sys + 2, y_sys + 1 + top_gap, meter_w, meter_load, load_fg, theme, system=True)
 
     if state.is_desktop and load_w is None:
         sys_frac = 0.0
@@ -717,7 +744,9 @@ def _draw_hero_cards(
     y_in_out = y_in + (in_h - 1) // 2
     y_sys_in_top = y_in_out if stacked else y_sys + sys_h // 3
     # Direct supply excludes power sent to the battery.
-    direct_w = min(t.system_power_in_w or 0.0, t.system_load_w or 0.0) if t else None
+    direct_w = None
+    if t and t.system_power_in_w and t.system_load_w and meter_load is not None:
+        direct_w = min(in_w, meter_load)
     if direct_sys:
         canvas.put_char(x_left + left_w - 1, y_in_out, "├", fg=theme.accent, bold=True)
     _draw_stepped_pipe(
@@ -762,7 +791,7 @@ def _draw_hero_cards(
         frame=state.anim_frame,
         paused=state.paused,
         label=("BATTERY" if wire_w >= 36 else "PWR") if s.lang == "en" else "供电",
-        watts=abs(net_w) if net_w is not None else None,
+        watts=abs(meter_net) if meter_net is not None else None,
     )
 
 
@@ -825,7 +854,10 @@ def _draw_battery_details(
     canvas.put_text(cx, y, amps, fg=net_power_color(b.net_power_w, theme), bold=True)
 
 
-def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, batt_h: int, state: DashboardState) -> None:
+def _draw_battery_card(
+    canvas: Canvas, x_left: int, y_batt: int, left_w: int, batt_h: int,
+    state: DashboardState, meter_net: Optional[float],
+) -> None:
     theme, s = state.theme, state.strings
     snap = state.snapshot
     assert snap is not None
@@ -925,7 +957,7 @@ def _draw_battery_card(canvas: Canvas, x_left: int, y_batt: int, left_w: int, ba
     if cell_w:
         _draw_cells(canvas, inner_bx + main_w + 3, y_batt + 1, cell_w, inner_bh, b, theme, s.lang)
 
-    net_num = _fmt_big_watts(net_w, main_w - 3 - _MIN_LEVEL_W, signed_plus=True)
+    net_num = _fmt_big_watts(meter_net, main_w - 3 - _MIN_LEVEL_W, signed_plus=True)
     net_min = max(_MIN_VA_W, big_value_width(net_num, "W", tight=True))
     level_min = _FULL_LEVEL_W if (b.level_percent or 0) >= 99.5 else _MIN_LEVEL_W
     level_w = min(main_w - 3 - net_min, max(level_min, (main_w - 2) // 2))
@@ -947,7 +979,8 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
     snap = state.snapshot
 
     load_w = snap.effective_system_load_w if snap else None
-    right_lbl = f"~{load_w:.1f}W" if (load_w is not None and load_w > 0) else None
+    meter_load, _ = state.meter_split
+    right_lbl = f"~{meter_load:.1f}W" if (meter_load is not None and meter_load > 0) else None
     if state.is_desktop and load_w is None:
         right_lbl = s.energy_impact
     title = "TOP CONSUMERS" if s.lang == "en" else "耗电排行"
@@ -1055,7 +1088,8 @@ def _draw_balance_summary(
     """Label the lines in source → destination order at the right edge."""
     theme, s = state.theme, state.strings
     supply, load, net = sample.input_power_w, sample.system_load_w, sample.net_battery_power_w
-    values = {"input": supply, "load": load, "battery": net}
+    meter_load, meter_net = _display_split(supply, load, net)
+    values = {"input": supply, "load": meter_load, "battery": meter_net}
     colors = {"input": theme.accent, "load": theme.load, "battery": net_power_color(net, theme)}
     shares: dict[str, float] = {}
     arrow_at = 1 if state.is_desktop else 0

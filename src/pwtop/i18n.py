@@ -131,8 +131,8 @@ class Strings:
         return self._t("电池净功率", "Net Batt")
 
     @property
-    def efficiency_loss(self) -> str:
-        return self._t("损耗", "Loss")
+    def adapter_efficiency(self) -> str:
+        return self._t("适配器效率", "Adapter efficiency")
 
     @property
     def reported_limit(self) -> str:

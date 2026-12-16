@@ -113,7 +113,7 @@ class PowerTelemetry:
     system_current_in_ma: Optional[int] = None
     system_load_mw: Optional[int] = None
     battery_power_mw: Optional[int] = None
-    adapter_efficiency_loss_mw: Optional[int] = None
+    adapter_efficiency: Optional[float] = None
     usb_power_out_mw: Optional[int] = None
     input_sensor: Optional[str] = None
     load_sensor: Optional[str] = None
@@ -170,10 +170,6 @@ class PowerTelemetry:
     @property
     def battery_power_w(self) -> Optional[float]:
         return None if self.battery_power_mw is None else self.battery_power_mw / 1000.0
-
-    @property
-    def adapter_efficiency_loss_w(self) -> Optional[float]:
-        return None if self.adapter_efficiency_loss_mw is None else self.adapter_efficiency_loss_mw / 1000.0
 
     @property
     def usb_power_out_w(self) -> Optional[float]:
@@ -329,13 +325,13 @@ def quantity(
     divisor: float = 1.0,
     unavailable: str = "Not available",
     show_plus: bool = False,
+    precision: int = 2,
 ) -> str:
     if value is None or not math.isfinite(value):
         return unavailable
     scaled = value / divisor
-    if show_plus and scaled > 0:
-        return f"+{scaled:.2f} {unit}"
-    return f"{scaled:.2f} {unit}"
+    sign = "+" if show_plus and scaled > 0 else ""
+    return f"{sign}{scaled:.{precision}f} {unit}"
 
 
 def format_duration(minutes: int, hours_unit: str = "h", minutes_unit: str = "min") -> str:
@@ -392,13 +388,21 @@ def _parse_telemetry(battery_dict: dict[str, Any]) -> Optional[PowerTelemetry]:
     telemetry: Optional[PowerTelemetry] = None
     if isinstance(raw_telemetry, dict) or usb_out_mw is not None:
         raw_t = raw_telemetry if isinstance(raw_telemetry, dict) else {}
+        input_mw = _opt_int(raw_t.get("SystemPowerIn"))
+        # AdapterEfficiencyLoss is the difference between these energy estimates.
+        # Their ratio avoids assuming a sample duration or treating energy as mW.
+        dc = _opt_int(raw_t.get("SystemEnergyConsumed"))
+        wall = _opt_int(raw_t.get("WallEnergyEstimate"))
+        efficiency = None
+        if (input_mw or 0) > 0 and dc is not None and wall is not None and 0 < dc < wall:
+            efficiency = dc / wall
         telemetry = PowerTelemetry(
-            system_power_in_mw=_opt_int(raw_t.get("SystemPowerIn")),
+            system_power_in_mw=input_mw,
             system_voltage_in_mv=_opt_int(raw_t.get("SystemVoltageIn")),
             system_current_in_ma=_opt_int(raw_t.get("SystemCurrentIn")),
             system_load_mw=_opt_int(raw_t.get("SystemLoad")),
             battery_power_mw=signed(raw_t.get("BatteryPower")),
-            adapter_efficiency_loss_mw=_opt_int(raw_t.get("AdapterEfficiencyLoss")),
+            adapter_efficiency=efficiency,
             usb_power_out_mw=usb_out_mw,
         )
     return telemetry
@@ -685,7 +689,7 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
     b = snapshot.battery
     lines.append(f"Status: {status_map[snapshot.status]}")
     lines.append(f"Battery level: {quantity(b.level_percent, '%')}")
-    lines.append(f"Net battery power (+ charging, - discharging): {quantity(b.net_power_w, 'W')}")
+    lines.append(f"Net battery power (+ charging, - discharging): {quantity(b.net_power_w, 'W', precision=3)}")
     lines.append(f"Battery voltage / current: {quantity(b.voltage_mv, 'V', 1000)} / {quantity(b.current_ma, 'A', 1000)}")
     if b.temperature_c is not None:
         lines.append(f"Battery temperature: {b.temperature_c:.1f} °C")
@@ -728,12 +732,14 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
             f"Negotiated voltage / current limit: "
             f"{quantity(c.negotiated_voltage_mv, 'V', 1000)} / {quantity(c.negotiated_current_ma, 'A', 1000)}"
         )
-        lines.append(f"Actual input power (telemetry): {quantity(t.system_power_in_mw, 'W', 1000)}")
+        if t.adapter_efficiency is not None:
+            lines.append(f"Estimated adapter efficiency: {t.adapter_efficiency:.1%}")
+        lines.append(f"DC input power (telemetry): {quantity(t.system_power_in_w, 'W', precision=3)}")
         lines.append(
             f"Input voltage / current (telemetry): "
             f"{quantity(t.system_voltage_in_mv, 'V', 1000)} / {quantity(t.system_current_in_ma, 'A', 1000)}"
         )
-        lines.append(f"System load power (telemetry): {quantity(t.system_load_mw, 'W', 1000)}")
+        lines.append(f"System load power (telemetry): {quantity(t.system_load_w, 'W', precision=3)}")
         if c.usb_pd_profiles:
             prof_text = "; ".join(
                 f"{quantity(p.max_voltage_mv, 'V', 1000)} × {quantity(p.max_current_ma, 'A', 1000)}"
@@ -743,7 +749,7 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
 
     lines.append(
         "\nNote: System readings may refresh at different times. "
-        "Input power includes system consumption; it is not measured at the wall outlet."
+        "DC input at the Mac supplies system load and battery charging. Adapter loss occurs upstream."
     )
     return "\n".join(lines)
 
@@ -840,13 +846,13 @@ class DemoTelemetryProvider:
             return mid + 2, mid, voltage_mv - 2 * mid - 2
 
         if scenario == DemoScenario.FAST_CHARGING:
-            input_w = 74.2 + w1 * 7.4
-            load_w = 27.6 + w2 * 4.8
-            net_w = max(2.0, input_w - load_w - 1.1)
+            input_mw = round(74200 + w1 * 7400)
+            load_mw = round(27600 + w2 * 4800)
+            net_mw = input_mw - load_mw
             voltage_mv = int(12620 + w1 * 40)
-            current_ma = int(net_w * 1_000_000 / voltage_mv)
+            current_ma = round(net_mw * 1000 / voltage_mv)
             in_v_mv = int(19840 + w1 * 35)
-            in_a_ma = int(input_w * 1_000_000 / in_v_mv)
+            in_a_ma = round(input_mw * 1000 / in_v_mv)
             return PowerSnapshot(
                 sample_time=now,
                 mac_model="Mac16,7",
@@ -862,7 +868,7 @@ class DemoTelemetryProvider:
                     level_percent=min(99.0, 76.0 + step * 0.08),
                     voltage_mv=voltage_mv,
                     current_ma=current_ma,
-                    net_power_w=voltage_mv * current_ma / 1_000_000.0,
+                    net_power_w=net_mw / 1000,
                     device_name="bq40z651",
                     cycle_count=168,
                     design_cycle_count=1000,
@@ -891,19 +897,20 @@ class DemoTelemetryProvider:
                     ),
                 ),
                 telemetry=PowerTelemetry(
-                    system_power_in_mw=int(input_w * 1000),
+                    system_power_in_mw=input_mw,
                     system_voltage_in_mv=in_v_mv,
                     system_current_in_ma=in_a_ma,
-                    system_load_mw=int(load_w * 1000),
-                    adapter_efficiency_loss_mw=1120,
+                    system_load_mw=load_mw,
+                    battery_power_mw=net_mw,
+                    adapter_efficiency=0.90,
                     usb_power_out_mw=820,
                 ),
             )
 
         if scenario == DemoScenario.ON_BATTERY:
-            load_w = 16.5 + w1 * 3.8 + w2 * 1.4
+            load_mw = round(16500 + w1 * 3800 + w2 * 1400)
             voltage_mv = int(11840 - w1 * 30)
-            current_ma = -int(load_w * 1_000_000 / voltage_mv)
+            current_ma = -round(load_mw * 1000 / voltage_mv)
             return PowerSnapshot(
                 sample_time=now,
                 mac_model="Mac16,7",
@@ -919,7 +926,7 @@ class DemoTelemetryProvider:
                     level_percent=64.0,
                     voltage_mv=voltage_mv,
                     current_ma=current_ma,
-                    net_power_w=voltage_mv * current_ma / 1_000_000.0,
+                    net_power_w=-load_mw / 1000,
                     device_name="bq40z651",
                     cycle_count=168,
                     design_cycle_count=1000,
@@ -936,14 +943,13 @@ class DemoTelemetryProvider:
                     system_power_in_mw=0,
                     system_voltage_in_mv=0,
                     system_current_in_ma=0,
-                    system_load_mw=int(load_w * 1000),
-                    adapter_efficiency_loss_mw=None,
+                    system_load_mw=load_mw,
+                    battery_power_mw=-load_mw,
                 ),
             )
 
         if scenario == DemoScenario.FULLY_CHARGED:
-            load_w = 22.4 + w1 * 2.2
-            in_w = load_w + 0.6
+            load_mw = round(22400 + w1 * 2200)
             return PowerSnapshot(
                 sample_time=now,
                 mac_model="Mac16,7",
@@ -984,11 +990,12 @@ class DemoTelemetryProvider:
                     ),
                 ),
                 telemetry=PowerTelemetry(
-                    system_power_in_mw=int(in_w * 1000),
+                    system_power_in_mw=load_mw,
                     system_voltage_in_mv=19910,
-                    system_current_in_ma=int(in_w / 19.91 * 1000),
-                    system_load_mw=int(load_w * 1000),
-                    adapter_efficiency_loss_mw=600,
+                    system_current_in_ma=round(load_mw / 19.91),
+                    system_load_mw=load_mw,
+                    battery_power_mw=0,
+                    adapter_efficiency=0.90,
                 ),
             )
 

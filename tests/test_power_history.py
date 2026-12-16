@@ -30,7 +30,7 @@ class TestPowerHistory(unittest.TestCase):
     def setUp(self) -> None:
         snapshot = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
         start = datetime.datetime(2026, 1, 1, 12)
-        # Input includes conversion loss. Load plus battery power would give 84 W.
+        # Measured input is 2 W above the sum of the two branch readings.
         history = [
             TelemetrySample(start + datetime.timedelta(seconds=i), 86.0, 38.0, 46.0, 80)
             for i in range(6)

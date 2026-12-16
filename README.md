@@ -13,7 +13,7 @@ Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powe
 
 - **Mac mini, Mac Studio, iMac & Mac Pro** keep the INPUT and SYSTEM wattmeters, power history and top consumers. The battery panel shows “No internal battery”.
 - **Unified 2-Tier Power Topology (Zero Duplication)**:
-  - **Input · USB PD (SPR + USB PD 3.1 EPR)**: Big rounded live input wattage, adapter name & negotiated wattage limit, live `V / A` load gauges, conversion loss, and ascending USB PD profile pillars (including `28V / 140W` EPR synthesis).
+  - **Input · USB PD (SPR + USB PD 3.1 EPR)** shows live DC input watts, adapter name, negotiated wattage limit, `V / A` gauges, estimated adapter efficiency and USB PD profiles (including `28V / 140W` EPR synthesis).
   - **System power** shows CPU and GPU watts below the whole-Mac reading when the counters are available. The component values are averages over the sampling interval.
   - **Battery** shows charge, remaining and full capacity in mAh, health, cycle count, net power, voltage and current. Supported batteries also show pack temperature, individual series cell voltages and the difference between the highest and lowest cell voltages (`ΔV`).
   - **Animated power flow** shows charging in green, direct supply in cyan and battery discharge in amber. Wide terminals give the paths more room and show watts beside the active lines when readings are available. Dashed lines indicate inactive paths.
@@ -83,7 +83,7 @@ On a MacBook, the percentages and colored bar describe the sample at the
 right edge. While charging, they show how much of the measured input goes
 to system load and to the battery. While discharging, they show how much
 power each source supplies. `Δ` is input minus load minus signed battery
-power. It can include conversion losses and differences in sensor timing.
+power. Readings that refresh at different times can leave a gap.
 
 Press `←` to review an earlier sample. The chart marks the selected time
 with `REPLAY` and keeps it at `0s`. The meters and process list stay live.
@@ -110,6 +110,16 @@ shows speed relative to that fan's maximum when available. A stopped fan reads
 reported minimum, maximum and target speeds. pwtop only reads the fan controller.
 
 ### MacBook sensor readings
+
+INPUT shows DC power reaching the Mac after adapter conversion. While
+charging, this power splits between SYSTEM and CHG. Adapter efficiency
+(`AC→DC` on narrow screens) is estimated from the ratio of macOS
+`SystemEnergyConsumed` to `WallEnergyEstimate`. Adapter loss occurs before
+INPUT and stays outside the power balance.
+
+When the raw readings balance, pwtop rounds the two branches together so
+their displayed watts add up to INPUT. The graph and Δ use the original
+readings. Run `pwtop --plain` to check the three readings to 0.001 W.
 
 On MacBooks, pwtop uses macOS IOReport energy counters when available. If the CPU counter is missing or stops updating, `CPU ~` marks an estimate from CPU energy charged to processes visible to the current user. This may undercount system activity and short-lived processes. The `~W` values in Top Consumers use relative energy impact from `top`. CPU and GPU power are already part of system load.
 

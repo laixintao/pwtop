@@ -16,6 +16,7 @@ from pwtop.telemetry import (
     DemoTelemetryProvider,
     PowerStatus,
     PowerTelemetry,
+    TelemetrySample,
     normalize_consumer_name,
     parse_battery_dict,
     parse_ioreg_plist,
@@ -28,6 +29,34 @@ from pwtop.widgets import DashboardState, render_dashboard
 
 
 class TestTelemetryParsing(unittest.TestCase):
+    def test_adapter_efficiency_uses_matching_energy_readings(self) -> None:
+        # Synchronous M4 Pro sample. The energy gap is separate from the DC split.
+        data = {
+            "SystemPowerIn": 75724, "SystemLoad": 25588, "BatteryPower": 50136,
+            "SystemEnergyConsumed": 21034, "WallEnergyEstimate": 23314, "AdapterEfficiencyLoss": 2280,
+        }
+        snap = parse_battery_dict({"ExternalConnected": True, "PowerTelemetryData": data}, "Mac")
+        self.assertAlmostEqual(snap.telemetry.adapter_efficiency, 21034 / 23314)
+        report = render_plain_text_report(snap)
+        self.assertIn("Estimated adapter efficiency: 90.2%", report)
+        self.assertIn("DC input power (telemetry): 75.724 W", report)
+        self.assertIn("System load power (telemetry): 25.588 W", report)
+        self.assertIn("Net battery power (+ charging, - discharging): 50.136 W", report)
+        for override in ({"SystemEnergyConsumed": None}, {"WallEnergyEstimate": 0},
+                         {"WallEnergyEstimate": 20000}, {"SystemPowerIn": 0}):
+            with self.subTest(override=override):
+                snap = parse_battery_dict({"ExternalConnected": True, "PowerTelemetryData": {**data, **override}}, "Mac")
+                self.assertIsNone(snap.telemetry.adapter_efficiency)
+                self.assertNotIn("adapter efficiency", render_plain_text_report(snap))
+
+    def test_demo_power_balances_in_milliwatts(self) -> None:
+        for scenario in (DemoScenario.FAST_CHARGING, DemoScenario.FULLY_CHARGED, DemoScenario.ON_BATTERY):
+            for step in range(60):
+                snap = DemoTelemetryProvider.make_snapshot(scenario, step)
+                t = snap.telemetry
+                self.assertEqual(t.system_power_in_mw, t.system_load_mw + t.battery_power_mw)
+                self.assertEqual(snap.battery.net_power_w, t.battery_power_w)
+
     def test_signed_normalization(self) -> None:
         self.assertIsNone(signed(None))
         self.assertIsNone(signed(True))
@@ -586,8 +615,43 @@ class TestCanvasAndDashboard(unittest.TestCase):
                 self.assertEqual(rows[top + gap + 1][col], "▼")
                 for offset in range(gap):
                     self.assertEqual(rows[top + offset + 1][col], "●" if phase == offset else "┃")
-                self.assertIn("CHG +40.7W", rows[top + 1 + gap // 2])
+                self.assertIn("CHG +41.8W", rows[top + 1 + gap // 2])
                 self.assertIn("POWER BALANCE", frame)
+
+    def test_adapter_efficiency_label_fits_both_languages(self) -> None:
+        snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
+        for width, lang, label in ((154, "en", "Adapter efficiency ≈90%"), (112, "en", "AC→DC ≈90%"),
+                                   (112, "zh", "适配器效率 ≈90%")):
+            state = DashboardState(snap, [], THEMES[0], Strings(lang))
+            frame = render_dashboard(width, 34, state).render_ansi(truecolor=False, full_screen=False)
+            self.assertIn(label, frame)
+        no_estimate = replace(snap, telemetry=replace(snap.telemetry, adapter_efficiency=None))
+        state = DashboardState(no_estimate, [], THEMES[0], Strings("en"))
+        frame = render_dashboard(154, 34, state).render_ansi(truecolor=False, full_screen=False)
+        self.assertIn("PD 20V×4.8A", frame)
+        self.assertNotIn("efficiency", frame)
+
+    def test_power_paths_and_chart_share_rounding_only_for_balanced_samples(self) -> None:
+        for supply, load, net, system_text, charge_text in (
+            (84760, 73120, 11640, "73.1", "11.7"),
+            (84760, 73140, 11620, "73.2", "11.6"),
+            (84740, 73160, 11580, "73.1", "11.6"),
+            (84761, 73120, 11640, "73.1", "11.6"),  # Keep even a 1 mW sensor discrepancy.
+        ):
+            with self.subTest(supply=supply, load=load, net=net):
+                snap = parse_battery_dict({
+                    "ExternalConnected": True, "IsCharging": True,
+                    "PowerTelemetryData": {"SystemPowerIn": supply, "SystemLoad": load, "BatteryPower": net},
+                }, "Mac")
+                sample = TelemetrySample.from_snapshot(snap)
+                state = DashboardState(snap, [sample], THEMES[0], Strings("en"))
+                frame = render_dashboard(154, 34, state).render_ansi(truecolor=False, full_screen=False)
+                self.assertIn(f"IN  {system_text}W", frame)
+                self.assertIn(f"CHG +{charge_text}W", frame)
+                self.assertIn(f"Input {supply / 1000:.1f}W → Load {system_text}W", frame)
+                self.assertIn(f"Battery +{charge_text}W", frame)
+                self.assertEqual(sample.system_load_w, load / 1000)
+                self.assertEqual(sample.net_battery_power_w, net / 1000)
 
     def test_wide_flow_labels_distinguish_simultaneous_sources(self) -> None:
         snap = parse_battery_dict({
@@ -601,6 +665,18 @@ class TestCanvasAndDashboard(unittest.TestCase):
             self.assertIn(f"{battery}  34.5W", frame)
             self.assertEqual(frame.count("▶"), 2)
             self.assertNotIn("▼", frame)
+
+    def test_hybrid_discharge_keeps_the_measured_input_and_battery_direction(self) -> None:
+        snap = parse_battery_dict({
+            "ExternalConnected": True,
+            "PowerTelemetryData": {"SystemPowerIn": 29560, "SystemLoad": 64120, "BatteryPower": -34560},
+        }, "Mac")
+        state = DashboardState(snap, [TelemetrySample.from_snapshot(snap)], THEMES[0], Strings("en"))
+        frame = render_dashboard(254, 34, state).render_ansi(truecolor=False, full_screen=False)
+        self.assertIn("DIRECT  29.6W", frame)
+        self.assertIn("BATTERY  34.5W", frame)
+        self.assertIn("Input 29.6W (46%) · Battery -34.5W (54%) → Load 64.1W", frame)
+        self.assertNotIn("CHG +", frame)
 
     def test_wide_desktop_omits_charging_and_unmeasured_watts(self) -> None:
         snap = parse_battery_dict({
