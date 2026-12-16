@@ -51,6 +51,41 @@ def _render_and_assert_widths(tc: unittest.TestCase, snap, history=None, sizes=(
 
 
 class TestCrossMacHardwareMatrix(unittest.TestCase):
+    def test_paused_battery_without_apple_raw_capacities(self) -> None:
+        # Simulate the alternate capacity fields without the AppleRaw pair.
+        fields = {
+            "ExternalConnected": True, "IsCharging": False, "CycleCount": 84,
+            "CurrentCapacity": 80, "MaxCapacity": 100,
+            "BatteryData": {"RemainingCapacity": 6400, "FullChargeCapacity": 8000, "DesignCapacity": 8579},
+        }
+        snap = parse_ioreg_plist(plistlib.dumps([fields]), "Mac16,5", "Apple M4 Max")
+        state = DashboardState(snap, [], THEMES[0], Strings("en"))
+        frame = render_dashboard(174, 48, state).render_ansi(truecolor=False, full_screen=False)
+        self.assertIn("CHARGING PAUSED", frame)
+        self.assertIn("6400/8000 mAh", frame)
+        self.assertIn("HP 93.3% · 84 cyc", frame)
+
+    def test_capacity_precedence_and_missing_health(self) -> None:
+        fields = {"CurrentCapacity": 80, "MaxCapacity": 100}
+        for full in (None, 0, 100, 65535):
+            with self.subTest(full=full):
+                b = parse_battery_dict({**fields, "FullChargeCapacity": full, "DesignCapacity": 8579}, "Mac").battery
+                assert b is not None
+                self.assertIsNone(b.raw_max_capacity_mah)
+                self.assertIsNone(b.health_percent)
+
+        gauge = {"RemainingCapacity": 0, "FullChargeCapacity": 8000}
+        b = parse_battery_dict({**fields, **gauge}, "Mac").battery
+        assert b is not None
+        self.assertEqual((b.raw_current_capacity_mah, b.raw_max_capacity_mah), (0, 8000))
+        self.assertIsNone(b.health_percent)  # No design capacity.
+
+        b = parse_battery_dict({
+            **fields, **gauge, "BatteryData": {"AppleRawCurrentCapacity": 100, "AppleRawMaxCapacity": 7316},
+        }, "Mac").battery
+        assert b is not None
+        self.assertEqual((b.raw_current_capacity_mah, b.raw_max_capacity_mah), (100, 7316))
+
     def test_apple_silicon_m4_140w_epr_full_speed(self) -> None:
         """Apple Silicon M4 Pro + Apple 140W USB-C Power Adapter via MagSafe 3 / EPR (28V x 5A, Index=7)."""
         payload: list[dict[str, Any]] = [

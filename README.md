@@ -125,6 +125,10 @@ On MacBooks, pwtop uses macOS IOReport energy counters when available. If the CP
 
 Battery details come from AppleSmartBattery and read-only AppleSMC sensors. The dashboard adapts to terminal width. Use `pwtop --plain` to see all available cell voltages and the CPU data source. Devices with unavailable sensors omit those readings.
 
+`HP` shows full charge capacity as a percentage of design capacity. If either
+reading is unavailable, pwtop shows `HP —`. The current charge percentage and
+cycle count are independent readings.
+
 When plugged in, the BATTERY title explains the charging state.
 
 | Label | Meaning |

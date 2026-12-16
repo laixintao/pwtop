@@ -502,16 +502,28 @@ def parse_battery_dict(
     else:
         estimated_minutes = None
 
-    raw_cur_cap = _opt_int(battery_dict.get("AppleRawCurrentCapacity"))
-    if raw_cur_cap is None:
-        raw_cur_cap = _opt_int(bdata.get("AppleRawCurrentCapacity"))
-    raw_max_cap = _opt_int(battery_dict.get("AppleRawMaxCapacity")) or _opt_int(bdata.get("AppleRawMaxCapacity"))
-    design_cap = _opt_int(battery_dict.get("DesignCapacity")) or _opt_int(bdata.get("DesignCapacity"))
-    # Legacy Intel MacBooks (macOS 10.15-12) expose raw mAh directly in MaxCapacity/CurrentCapacity (>100)
-    if raw_max_cap is None and maximum is not None and maximum > 100:
+    def capacity_mah(key: str, *, remaining: bool = False) -> Optional[int]:
+        # A MacBook's full/design capacity exceeds the 0–100 percentage range.
+        # Remaining charge, however, can legitimately reach zero.
+        for source in (battery_dict, bdata):
+            value = _opt_int(source.get(key))
+            if value is not None and (0 if remaining else 101) <= value < 65535:
+                return value
+        return None
+
+    raw_cur_cap = capacity_mah("AppleRawCurrentCapacity", remaining=True)
+    raw_max_cap = capacity_mah("AppleRawMaxCapacity")
+    design_cap = capacity_mah("DesignCapacity")
+    # Legacy Intel MacBooks expose raw mAh directly in MaxCapacity/CurrentCapacity.
+    if raw_max_cap is None and maximum is not None and 100 < maximum < 65535:
         raw_max_cap = int(maximum)
         if raw_cur_cap is None and capacity is not None:
             raw_cur_cap = int(capacity)
+    # The gauge can also report mAh without the AppleRaw fields.
+    if raw_cur_cap is None:
+        raw_cur_cap = capacity_mah("RemainingCapacity", remaining=True)
+    if raw_max_cap is None:
+        raw_max_cap = capacity_mah("FullChargeCapacity")
 
     # Some Macs expose these in AppleSmartBattery. Prefer those values when available.
     temp = _opt_float(battery_dict.get("Temperature"))
