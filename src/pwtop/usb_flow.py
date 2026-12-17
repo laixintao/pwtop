@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
-from .canvas import Canvas, text_width
+from .canvas import Canvas, text_width, truncate_text
 from .device_art import device_art, draw_device_art, is_magsafe_case
 from .i18n import Strings
 from .ports import PowerPort, USBOutput
@@ -23,6 +23,17 @@ def usb_watts(watts: Optional[float]) -> str:
     if watts is None:
         return "—"
     return f"{watts * 1000:.0f}mW" if 0 < watts < 0.1 else f"{watts:.2f}W"
+
+
+def usb_total(telemetry: PowerTelemetry) -> str:
+    """Report a lower bound while macOS has only sampled some ports."""
+    total = telemetry.usb_power_out_w
+    if total is None:
+        known = sum(output.power_mw or 0 for output in telemetry.usb_outputs)
+        if known:
+            # A rounded-up reading could exceed the true lower bound.
+            return "≥" + usb_watts((known if known < 100 else known // 10 * 10) / 1000)
+    return usb_watts(total)
 
 
 def _port_lines(output: USBOutput, s: Strings, width: int) -> tuple[str, str]:
@@ -107,6 +118,10 @@ def _draw_device_columns(
     count = len(outputs)
     width = (w - 2) // count
     x += (w - width * count) // 2
+    # All portraits share a port row and a detail row. Reserve a space
+    # between columns even when a physical location fills the whole slot.
+    caption_w = width - int(count > 1)
+    split_location = count > 1 and any(text_width(port_label(o.port, s)) > caption_w for o in outputs)
     for i, output in enumerate(outputs):
         left = x + i * width
         port = output.port
@@ -115,7 +130,7 @@ def _draw_device_columns(
         draw_device_art(canvas, left + (width - len(art[0])) // 2, y, art, active, theme)
         row = y + len(art)
         # Leave a gap between neighbouring names, even at a full slot width.
-        name = _device_name(port, s, width - 1)
+        name = truncate_text(_device_name(port, s, caption_w), caption_w)
         canvas.put_centered(left, row, width, name, fg=theme.text, bold=True)
         if count > 1:
             watts = usb_watts(output.power_w)
@@ -125,7 +140,10 @@ def _draw_device_columns(
             row += 1
             canvas.put_centered(left, row, width, watts, fg=theme.warn if active else theme.muted, bold=True)
         if h >= 7:
-            label, details = _port_lines(output, s, width)
+            if split_location:
+                label, details = port.label, s.port_location(port.location)
+            else:
+                label, details = _port_lines(output, s, caption_w)
             canvas.put_centered(left, row + 1, width, label, fg=theme.text)
             canvas.put_centered(left, row + 2, width, details, fg=theme.muted)
 
@@ -152,7 +170,7 @@ def draw_usb_flow(
     cx = x + w // 2
     arrow_on_border = False
     if boxed:
-        total = usb_watts(telemetry.usb_power_out_w)
+        total = usb_total(telemetry)
         title = s.usb_out
         padding = 2 if text_width(title + total) + 9 <= w else 1
         canvas.draw_box(x, top, w, h, border_fg=theme.warn_dim if active else theme.border)

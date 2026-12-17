@@ -590,31 +590,75 @@ class TestCanvasAndDashboard(unittest.TestCase):
                                 f"Width mismatch at row {row_idx} for {width}x{height} {lang} {scenario}",
                             )
 
-    def test_wide_and_tall_terminals_only_add_outer_margins(self) -> None:
+    def test_wide_terminals_expand_the_lower_panels_only(self) -> None:
         for scenario in (DemoScenario.FULLY_CHARGED, DemoScenario.FAST_CHARGING, DemoScenario.USB):
             snap = DemoTelemetryProvider.make_snapshot(scenario)
             state = DashboardState(snap, DemoTelemetryProvider.make_demo_history(scenario),
                                    THEMES[0], Strings("en"), DemoTelemetryProvider.make_demo_consumers())
-            for mode in ("top", "battery_wave"):
+            for mode, title in (("top", "TOP CONSUMERS"), ("battery_wave", "BATTERY FLOW")):
                 state.right_panel_mode = mode
-                reference = None
+                previous = (0, 0)
                 for width, height in ((170, 40), (268, 90), (320, 100)):
                     with self.subTest(size=(width, height), scenario=scenario, mode=mode):
                         canvas = render_dashboard(width, height, state)
                         rows = canvas.render_ansi(truecolor=False, full_screen=False).splitlines()
-                        top = next(i for i, row in enumerate(rows) if row.strip())
-                        bottom = max(i for i, row in enumerate(rows) if row.strip())
-                        left = min(len(row) - len(row.lstrip()) for row in rows if row.strip())
-                        right = max(len(row.rstrip()) for row in rows)
-                        self.assertLessEqual(abs(left - (width - right)), 1)
-                        self.assertLessEqual(abs(top - (height - 1 - bottom)), 1)
-                        content = [row[left:right] for row in rows[top:bottom + 1]]
-                        if reference is None:
-                            reference = content
-                        self.assertEqual(content, reference)
+                        self.assertIn(snap.mac_model, rows[0])
+                        self.assertEqual(rows[0].index("●"), width - 4)
+                        self.assertTrue(rows[-1].startswith("  q quit"))
+                        self.assertEqual(rows[1].index("╭─ INPUT"), 1)
+                        self.assertEqual(rows[1].index("╮"), 70)
+                        system = next(row for row in rows if " SYSTEM " in row)
+                        start = system.index("╭─ SYSTEM")
+                        self.assertEqual(system.index("╮", start) - start + 1, 32)
+                        chart = next(row for row in rows if "POWER BALANCE" in row)
+                        self.assertIn(title, chart)
+                        self.assertEqual((chart.index("╭"), chart.rindex("╮")), (1, width - 2))
+                        ends = [i for i, ch in enumerate(chart) if ch in "╭╮"]
+                        self.assertEqual(ends, [i for i, ch in enumerate(rows[-2]) if ch in "╰╯"])
+                        sizes = (ends[1] - ends[0] + 1, ends[3] - ends[2] + 1)
+                        self.assertGreater(sizes[0], previous[0])
+                        self.assertGreater(sizes[1], previous[1])
+                        self.assertLessEqual(ends[2] - ends[1] - 1, 2)
+                        previous = sizes
                         if scenario == DemoScenario.FULLY_CHARGED:
                             self.assertIn("DIRECT  22.4W", "\n".join(rows))
                             self.assertEqual(sum(row.count("▶") for row in rows), 1)
+
+    def test_more_space_for_ranking_bars_preserves_all_consumers(self) -> None:
+        snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FULLY_CHARGED)
+        consumers = DemoTelemetryProvider.make_demo_consumers()
+        state = DashboardState(snap, [], THEMES[0], Strings("en"), consumers)
+        for height, below in ((26, False), (42, True)):
+            rows = render_dashboard(150, height, state).render_ansi(truecolor=False, full_screen=False).splitlines()
+            header = next(row for row in rows if "TOP CONSUMERS" in row)
+            column = header.rindex("╭")
+            ranking = [row[column:] for row in rows]
+            self.assertEqual(sum("■ " in row for row in ranking), len(consumers))
+            first = next(i for i, row in enumerate(ranking) if "WindowServer" in row)
+            self.assertIn("~", ranking[first])
+            self.assertIn("█", ranking[first + int(below)])
+            self.assertEqual(ranking[-2][0], "╰")
+
+    def test_wide_ranking_and_stats_share_column_edges_across_device_changes(self) -> None:
+        consumers = DemoTelemetryProvider.make_demo_consumers()
+        for width in (198, 232, 268, 320):
+            edge = None
+            for scenario in (DemoScenario.FULLY_CHARGED, DemoScenario.USB):
+                state = DashboardState(DemoTelemetryProvider.make_snapshot(scenario),
+                                       DemoTelemetryProvider.make_demo_history(scenario),
+                                       THEMES[0], Strings("en"), consumers)
+                rows = render_dashboard(width, 64, state).render_ansi(truecolor=False, full_screen=False).splitlines()
+                top = next(i for i, row in enumerate(rows) if "TOP CONSUMERS" in row)
+                column = rows[top].rindex("╭")
+                self.assertEqual(column, rows[1].rindex("╭"))
+                if edge is not None:
+                    self.assertEqual(column, edge)
+                edge = column
+                for before, after in (("Min", "CPU %"), ("Avg", "Impact"), ("Peak", "Power")):
+                    self.assertEqual(rows[2].rindex(before) + len(before), rows[top + 1].rindex(after) + len(after))
+                self.assertRegex(next(row for row in rows if "WindowServer" in row), r"31\.8 +34\.2 +~[0-9.]+W")
+                if scenario == DemoScenario.USB:
+                    self.assertRegex(next(row for row in rows if "USB-C 3 Out" in row), r"— +— +7\.51W")
 
     def test_charging_path_retains_arrow_and_chart_across_heights(self) -> None:
         snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)

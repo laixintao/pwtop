@@ -9,6 +9,7 @@ from dataclasses import replace
 
 from pwtop.app import PwtopApp
 from pwtop.canvas import Canvas, text_width
+from pwtop.components import ComponentPower
 from pwtop.i18n import Strings
 from pwtop.telemetry import DemoScenario, DemoTelemetryProvider, TelemetrySample
 from pwtop.themes import THEMES, VIVID
@@ -181,6 +182,55 @@ class TestPowerHistory(unittest.TestCase):
             peak = next(x for row in canvas.grid for x, c in enumerate(row) if "⠁" <= c.ch <= "⣿")
             self.assertAlmostEqual(right - peak, (right - left) * 3 / duration, delta=1)
 
+    def test_wide_statistics_follow_the_selected_window_and_replay_cursor(self) -> None:
+        sample = self.state.history[0]
+        self.state.history = [
+            replace(sample, timestamp=sample.timestamp + datetime.timedelta(seconds=t), system_load_w=load)
+            for t, load in ((0, 150), (16, 10), (20, 25), (30, 19), (31, 100))
+        ]
+        self.state.window_sec = 15
+        self.state.replay_index = 3
+        rows = render_dashboard(268, 90, self.state).render_ansi(truecolor=False, full_screen=False).splitlines()
+        column = rows[1].rindex("╭")
+        stats = [row[column:] for row in rows[:15]]
+        self.assertIn("POWER STATS (W)", stats[1])
+        self.assertIn("14s · 3 samples", stats[1])
+        self.assertRegex(next(row for row in stats if "■ Load" in row), r"10\.0 +18\.0 +25\.0")
+        self.assertIn("REPLAY 12:00:30", "\n".join(rows))
+        self.assertNotIn("POWER STATS", render_dashboard(156, 42, self.state).render_ansi(False, False))
+
+    def test_wide_idle_chart_marks_the_expanded_range_only_for_a_zero_battery(self) -> None:
+        self.state.history = [replace(pt, input_power_w=26, system_load_w=26, net_battery_power_w=0)
+                              for pt in self.state.history]
+        chart = chart_text(render_dashboard(268, 90, self.state))
+        self.assertIn("21–31W", chart)
+        self.assertIn("21W ┤", chart)
+        self.assertIn("Battery 0.0W", chart)
+        self.assertNotIn("0W ┣", chart)
+        self.state.right_panel_mode = "battery_wave"
+        paired = chart_text(render_dashboard(268, 90, self.state))
+        self.assertTrue(any(row.count("0W ┣") == 2 for row in paired.splitlines()))
+        self.assertEqual(paired.count("-15s"), 2)
+        self.state.right_panel_mode = "top"
+        self.state.history[-1] = replace(self.state.history[-1], net_battery_power_w=-0.5)
+        self.assertIn("0W ┣", chart_text(render_dashboard(268, 90, self.state)))
+
+    def test_component_curves_share_the_time_axis_and_leave_sensor_gaps_blank(self) -> None:
+        self.assertNotIn("COMPONENT POWER", chart_text(render_dashboard(268, 90, self.state)))
+        self.state.history[0] = replace(self.state.history[0], components=ComponentPower(3, 1))
+        self.state.history[-1] = replace(self.state.history[-1], components=ComponentPower(4, 2, True))
+        chart = chart_text(render_dashboard(268, 90, self.state))
+        main, detail = chart.split("COMPONENT POWER (W)")
+        self.assertIn("CPU ~4.0W", detail)
+        self.assertIn("GPU 2.0W", detail)
+        self.assertEqual(chart.count("-15s"), 1)
+        def columns(text):
+            return {x for row in text.splitlines() for x, ch in enumerate(row) if "⠁" <= ch <= "⣿"}
+        self.assertEqual(columns(detail), {min(columns(main)), max(columns(main))})
+        self.assertNotIn("COMPONENT POWER", chart_text(render_dashboard(268, 42, self.state)))
+        self.state.chart_mode = "load"
+        self.assertNotIn("COMPONENT POWER", chart_text(render_dashboard(268, 90, self.state)))
+
 
 class TestHistoryControls(unittest.TestCase):
     def setUp(self) -> None:
@@ -190,6 +240,20 @@ class TestHistoryControls(unittest.TestCase):
 
     def chart(self) -> str:
         return chart_text(render_dashboard(116, 34, self.app.build_state()))
+
+    def test_wide_startup_expands_until_manual_zoom(self) -> None:
+        def wide():
+            return self.app.render_frame(268, 46, truecolor=False, full_screen=False)
+
+        self.app.history = self.app.history[-4:]
+        self.assertIn("-15s", wide())
+        self.assertIn("-120s", self.chart())
+        self.app.history = DemoTelemetryProvider.make_demo_history(DemoScenario.FAST_CHARGING, count=12)
+        self.assertIn("-30s", wide())
+        self.app.handle_input("+")
+        self.assertIn("-15s", wide())
+        self.app.handle_input("---")
+        self.assertIn("-120s", wide())
 
     def test_replay_stays_on_selected_sample_while_live_polling_continues(self) -> None:
         app = self.app

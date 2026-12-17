@@ -17,9 +17,9 @@ Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powe
   - **System power** shows CPU and GPU watts below the whole-Mac reading when the counters are available. The component values are averages over the sampling interval.
   - **USB-C ports** show where power enters the Mac and how much power each port supplies to attached devices. Supported Macs also report the physical port location and device name.
   - **Battery** shows charge, remaining and full capacity in mAh, health, cycle count, net power, voltage and current. Supported batteries also show pack temperature, individual series cell voltages and the difference between the highest and lowest cell voltages (`ΔV`).
-  - **Animated power flow** shows charging in green, direct supply in cyan and battery discharge in amber. Longer paths show watts when available. On wide screens the dashboard stays centered, with limits on panel sizes and connector lengths.
+  - **Animated power flow** shows charging in green, direct supply in cyan and battery discharge in amber. Longer paths show watts when available. The meters stay compact while power history and the consumer ranking fill the remaining terminal space.
 - **Power history (`POWER BALANCE`)** plots input, system load and net battery power on the same watt scale. The highlighted `0W` line separates charging above it from discharging below it. Use `←` and `→` to replay samples and `+` and `-` to zoom.
-- **Live Top Power Consumers (`TOP CONSUMERS`)**: Graphical horizontal bar chart aggregating `WindowServer`, Chrome/Zoom/VS Code helpers, and USB-C PowerOut (press `v` to toggle with `BATTERY FLOW`).
+- **Live Top Power Consumers (`TOP CONSUMERS`)** groups processes such as Chrome helpers and shows USB output alongside them. Wider panels separate CPU usage, energy impact and watts into columns. Press `v` to switch to `BATTERY FLOW`.
 - **Native Transparency & Bilingual UI**: Transparent terminal background across 4 themes (`vivid`, `light`, `mono`, `ansi`), English default with live `EN / 中文` toggle (`l`), one-key plain-text report copy (`c` via `pbcopy`), and zero third-party runtime dependencies.
 
 ## Installation
@@ -78,10 +78,19 @@ pwtop --plain
 
 ### Reading power history
 
-The chart starts empty and shows two minutes by default. Each sample arrives
-at `0s` on the right. Earlier readings move left according to elapsed time.
-Changing the polling rate keeps the same time scale. The static
-`--demo --once` preview includes simulated history.
+The chart shows two minutes by default. Each sample arrives at `0s` on the
+right. Earlier readings move left according to elapsed time. At 198 columns
+or wider, the live chart starts at 15 seconds and expands to 30, 60 and
+120 seconds as samples arrive. Press `+` or `-` to select a fixed window.
+The static `--demo --once` preview includes simulated history.
+
+On wide screens, `POWER STATS` shows the minimum, average and peak watts for
+the samples in view, including during replay. Each small trend line uses
+its own range. When battery power stays at zero, a tall live chart can
+focus on the range of the active meters. The title shows the watt range
+and the legend keeps the zero battery reading. Tall windows also show
+CPU and GPU power below the main chart when those readings are available.
+Both plots share the time axis. Gaps indicate missing component readings.
 
 On a MacBook, the percentages and colored bar describe the sample at the
 right edge. While charging, they show how much of the measured input goes
@@ -120,7 +129,8 @@ bar shows the Mac’s own estimated power. The amber part shows USB OUT as
 a share of the total. For example, a 23.7 W load with 6.57 W going to an
 iPhone leaves about 17.1 W for the Mac. If a reading is missing or the
 USB reading exceeds the load, pwtop hides the split until the readings
-are consistent.
+are consistent. When only some ports have reported watts, a value such
+as `≥6.55W` shows the known minimum. The other ports still show a dash.
 
 Try `pwtop --demo usb --once --size 144x34` to see the iPhone, AirPods Pro
 charging case and portable SSD together. The icons use the device names
@@ -161,7 +171,7 @@ When the raw readings balance, pwtop rounds the two branches together so
 their displayed watts add up to INPUT. The graph and Δ use the original
 readings. Run `pwtop --plain` to check the three readings to 0.001 W.
 
-On MacBooks, pwtop uses macOS IOReport energy counters when available. If the CPU counter is missing or stops updating, `CPU ~` marks an estimate from CPU energy charged to processes visible to the current user. This may undercount system activity and short-lived processes. The `~W` values in Top Consumers use relative energy impact from `top`. CPU and GPU power are already part of system load.
+On MacBooks, pwtop uses macOS IOReport energy counters when available. If the CPU counter is missing or stops updating, `CPU ~` marks an estimate from CPU energy charged to processes visible to the current user. This may undercount system activity and short-lived processes. The `~W` values in Top Consumers use relative energy impact across the processes sampled by `top` (up to 35), including rows that do not fit on screen. CPU and GPU power are already part of system load.
 
 Battery details come from AppleSmartBattery and read-only AppleSMC sensors. The dashboard adapts to terminal width. Use `pwtop --plain` to see all available cell voltages and the CPU data source. Devices with unavailable sensors omit those readings.
 

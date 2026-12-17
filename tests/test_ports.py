@@ -187,7 +187,10 @@ class TestUSBFlow(unittest.TestCase):
                         self.assertLessEqual(source[3] - source[1] + 1, 6)
                         self.assertLessEqual(batt[3] - batt[1] + 1, 7)
                         self.assertLessEqual(load[3] - load[1] + 1, 11)
-                        self.assertLessEqual(history[3] - history[1] + 1, 15)
+                        self.assertEqual(source[0], 1)
+                        self.assertEqual(history[3], height - 2)
+                        if width >= 206 and len(snap.telemetry.usb_outputs) <= 1:
+                            self.assertLessEqual(abs(load[0] + load[2] - (width - 1)), 1)
                         if width >= 112 or not snap.telemetry.usb_outputs:
                             self.assertLessEqual(abs(load[1] + load[3] - source[1] - batt[3]), 1)
                         if not snap.telemetry.usb_outputs:
@@ -201,7 +204,29 @@ class TestUSBFlow(unittest.TestCase):
                         else:
                             self.assertEqual(load[::2], device[::2])
                             self.assertLess(load[3], device[1])
-                        self.assertLessEqual(abs(source[0] - (width - 1 - device[2])), 1)
+                        self.assertLess(device[2], width - 1)
+                        if width >= 206:
+                            self.assertLessEqual(device[2], history[2])
+
+    def test_partial_usb_output_keeps_known_watts_and_an_unknown_share(self):
+        case = PowerPort(1, location="left-back", device="MagSafe Charging Case (USB-C)")
+        outputs = (USBOutput(PHONE, 6558, 5198, 1262), USBOutput(case))
+        telemetry = replace(self.snap.telemetry, usb_outputs=outputs)
+        self.assertIsNone(telemetry.usb_power_out_w)
+        snap = replace(self.snap, telemetry=telemetry)
+        for lang, title, name in (("en", "USB OUT", "MagSafe Case"), ("zh", "对外供电", "MagSafe 充电盒")):
+            rows = frame(snap, 268, 90, lang).splitlines()
+            header = next(i for i, row in enumerate(rows) if title in row)
+            self.assertIn("≥6.55W", rows[header])
+            split = next(i for i, row in enumerate(rows) if "Mac —" in row)
+            self.assertIn("USB ≥6.55W", rows[split])
+            self.assertNotIn("▀", rows[split + 1])
+            phone = next(i for i, row in enumerate(rows) if "iPhone" in row)
+            self.assertIn(name, rows[phone])
+            self.assertRegex(rows[phone + 1], r"6.56W +—")
+            self.assertRegex(rows[phone + 2], r"USB-C 3 .* USB-C 1 ")
+            self.assertIn("5.20V × 1.26A", rows[phone + 3])
+            self.assertNotIn("USB-C 1 Out", "\n".join(rows))
 
     def test_tall_narrow_history_starts_below_all_devices(self):
         rows = frame(self.snap, 80, 40).splitlines()

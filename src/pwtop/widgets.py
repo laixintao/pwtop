@@ -16,14 +16,17 @@ from .telemetry import (
     PowerConsumer,
     PowerSnapshot,
     PowerStatus,
+    PowerTelemetry,
     TelemetrySample,
     USBPDProfile,
     format_duration,
 )
 from .themes import Color, Theme, lerp_color
-from .usb_flow import draw_usb_flow, port_label, usb_watts
+from .usb_flow import draw_usb_flow, port_label, usb_total, usb_watts
 
 DEFAULT_WINDOW_SEC = 120
+WINDOWS_SEC = (15, 30, 60, DEFAULT_WINDOW_SEC, 300, 600)
+_WIDE_WIDTH = 198
 _METER_SAMPLES = 180  # Keep the live meters' original averaging window independent of replay.
 
 
@@ -43,12 +46,22 @@ class DashboardState:
     show_help: bool = False
     error_message: Optional[str] = None
     toast_message: Optional[str] = None
-    window_sec: int = DEFAULT_WINDOW_SEC
+    window_sec: Optional[int] = None  # None follows the live default until the user zooms.
     replay_index: Optional[int] = None
 
     @property
     def is_desktop(self) -> bool:
         return self.snapshot is not None and self.snapshot.status == PowerStatus.NO_BATTERY
+
+    def history_duration(self, width: int) -> int:
+        if self.window_sec is not None:
+            return self.window_sec
+        if width >= _WIDE_WIDTH and self.replay_index is None and self.history:
+            # Grow the live timescale in familiar steps while the buffer fills.
+            span = (self.history[-1].timestamp - self.history[0].timestamp).total_seconds()
+            if span < DEFAULT_WINDOW_SEC:
+                return next(seconds for seconds in WINDOWS_SEC if seconds >= span)
+        return DEFAULT_WINDOW_SEC
 
     @property
     def meter_split(self) -> tuple[Optional[float], Optional[float]]:
@@ -202,8 +215,6 @@ _SYSTEM_WIDTH = 32
 _MIN_SYSTEM_WIDTH = 21  # Compact chip and a two-digit reading with one decimal.
 _MIN_WIRE = 4
 _WIRE_WIDTH = 16  # Room for "BATTERY  34.5W" and a space on each side.
-_CHART_HEIGHT = 15
-_RANKING_WIDTH = 56
 
 
 @dataclass(frozen=True)
@@ -223,10 +234,6 @@ class _Grid:
     stacked: bool
 
     @property
-    def width(self) -> int:
-        return self.left + self.wire + self.system + self.usb_gap + self.usb
-
-    @property
     def source_h(self) -> int:
         return self.top + self.bridge + self.bottom
 
@@ -241,7 +248,7 @@ class _Grid:
         return max(self.source_h, self.load_h)
 
 
-def _dashboard_grid(w: int, body_h: int, state: DashboardState) -> _Grid:
+def _dashboard_grid(w: int, body_h: int, state: DashboardState, *, screen_w: int) -> _Grid:
     snap = state.snapshot
     assert snap is not None
     count = len(snap.telemetry.usb_outputs) if snap.telemetry else 0
@@ -255,7 +262,11 @@ def _dashboard_grid(w: int, body_h: int, state: DashboardState) -> _Grid:
     # twenty for the title, wattage and port description.
     available = w - minimum - _MIN_WIRE - 3
     if count and available >= _MIN_SYSTEM_WIDTH + 20:
-        preferred = 22 if count == 1 else min(38, 2 + count * 12)
+        # Wider slots fit a full location and electrical readings below each portrait.
+        preferred = 22 if count == 1 else min(3, count) * 12 + 2
+        if count > 1:
+            room = w - _SOURCE_WIDTH - _SYSTEM_WIDTH - _WIRE_WIDTH - 5
+            preferred = max(preferred, min(room, 2 + 21 * min(3, count)))
         usb = max(20, min(preferred, available - (30 if count == 1 else 25)))
         if count >= 3 and usb < 10 * count + 2:
             usb = min(usb, 26)  # compact list
@@ -267,13 +278,14 @@ def _dashboard_grid(w: int, body_h: int, state: DashboardState) -> _Grid:
         wire = _MIN_WIRE
         system = w - left - wire
     else:
-        # Once both meters fit, extra columns go to the connector, then
-        # to the outer margins. The load split benefits from a wider meter.
+        # Keep the sources at the left edge and the load at the midpoint
+        # when there is room. USB occupies its own column to the right.
         space = w - usb - usb_gap - _MIN_WIRE
         target = max(30 if usb else 26, space - _SOURCE_WIDTH)
         system = max(_MIN_SYSTEM_WIDTH, min(_SYSTEM_WIDTH, target, space - minimum))
         left = min(_SOURCE_WIDTH, space - system)
-        wire = min(_WIRE_WIDTH, _MIN_WIRE + space - left - system)
+        target_wire = max(_WIRE_WIDTH, (screen_w - system) // 2 - left)
+        wire = min(target_wire, _MIN_WIRE + space - left - system)
 
     # Leave five rows for history. Input needs three rows of digits and
     # an optional caption, regardless of the number of fans in SYSTEM.
@@ -319,23 +331,28 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         return canvas
 
     snap = state.snapshot
-    error_h = int(bool(state.error_message))
-    body_h = height - 2 - error_h
-    grid = _dashboard_grid(width - 2, body_h, state) if snap else None
-
-    # Center the status and shortcut rows with the bounded dashboard.
-    inner_w = grid.width if grid else min(width - 2, _SOURCE_WIDTH + _SYSTEM_WIDTH + _WIRE_WIDTH)
-    body_h = min(body_h, (grid.height if grid else 0) + _CHART_HEIGHT)
-    x = (width - inner_w) // 2
-    y = (height - body_h - error_h - 2) // 2
-    _draw_topbar(canvas, x + 1, y, inner_w - 2, state)
+    x, inner_w = 1, width - 2
+    body_top = 1 + int(bool(state.error_message))
+    body_h = height - body_top - 1
+    _draw_topbar(canvas, x + 1, 0, inner_w - 2, state)
     if state.error_message:
-        canvas.put_text(x + 1, y + 1, f"! {state.error_message}", fg=theme.danger, bold=True, max_width=inner_w - 2)
-    body_top = y + 1 + error_h
-    if snap is None or grid is None:
+        canvas.put_text(x + 1, 1, f"! {state.error_message}", fg=theme.danger, bold=True, max_width=inner_w - 2)
+    if snap is None:
         canvas.put_centered(x, body_top + body_h // 2, inner_w, s.chart_waiting, fg=theme.muted)
     else:
-        _draw_hero_cards(canvas, x, body_top, inner_w, grid, state)
+        # The upper and lower rows share a gutter on wide screens. Keep the
+        # process list and plot stable as devices connect and disconnect.
+        available = inner_w - 2
+        wide = width >= _WIDE_WIDTH and not (state.is_desktop and not state.history)
+        # After the table has room for its columns, give the next cells
+        # to the circuit until the three portraits and both meters fit.
+        consumers_w = min(available // 3, max(54, available - 155))
+        chart_w = available - consumers_w
+        circuit_w = chart_w if wide else inner_w
+        grid = _dashboard_grid(circuit_w, body_h, state, screen_w=inner_w)
+        _draw_hero_cards(canvas, x, body_top, circuit_w, grid, state)
+        if wide:
+            _draw_window_stats(canvas, x + chart_w + 2, body_top, consumers_w, grid.height, state)
         chart_h = body_h - grid.height
         cur_y = body_top + grid.height
         if chart_h >= 5:
@@ -345,8 +362,7 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
             if state.chart_mode != "all":
                 modes = (state.chart_mode,)
             if state.is_desktop and (snap.effective_system_load_w is None or not state.history):
-                ranking_w = min(_RANKING_WIDTH, inner_w)
-                _draw_top_consumers_panel(canvas, x + (inner_w - ranking_w) // 2, cur_y, ranking_w, chart_h, state)
+                _draw_top_consumers_panel(canvas, x, cur_y, inner_w, chart_h, state)
             elif not split or (flow and state.chart_mode == "battery"):
                 _draw_power_history(canvas, x, cur_y, inner_w, chart_h, state, modes, battery_flow=flow)
             elif flow:
@@ -357,15 +373,10 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
                 _draw_power_history(canvas, x + inner_w - plot_w, cur_y, plot_w, chart_h, state, ("battery",),
                                     battery_flow=True, scale_modes=scale)
             else:
-                # Keep both outer edges aligned. The charts can share the
-                # space underneath the wire and the accessory branch.
-                gap = min(6, grid.wire)
-                consumers_w = min(_RANKING_WIDTH, max(28, inner_w - max(60, grid.left) - gap))
-                chart_w = inner_w - consumers_w - gap
                 _draw_power_history(canvas, x, cur_y, chart_w, chart_h, state, modes)
                 _draw_top_consumers_panel(canvas, x + inner_w - consumers_w, cur_y, consumers_w, chart_h, state)
 
-    _draw_footer(canvas, x + 1, body_top + body_h, inner_w - 2, state)
+    _draw_footer(canvas, x + 1, height - 1, inner_w - 2, state)
 
     if state.show_help:
         _draw_help_modal(canvas, width, height, state)
@@ -462,13 +473,14 @@ def _draw_stepped_pipe(
 
 
 def _draw_system_split(
-    canvas: Canvas, x: int, y: int, width: int, load: Optional[float], output: Optional[float],
+    canvas: Canvas, x: int, y: int, width: int, load: Optional[float], telemetry: PowerTelemetry,
     theme: Theme, *, bar: bool,
 ) -> None:
     """USB power is already included in SYSTEM. Show each part of the total once."""
     # The port meter can be a minute older than the system meter. Don't
     # invent a negative Mac reading or a percentage from mismatched samples.
-    usb = f"USB {usb_watts(output)}"
+    output = telemetry.usb_power_out_w
+    usb = f"USB {usb_total(telemetry)}"
     mac = "Mac —"
     fraction = None
     if load is not None and load > 0 and output is not None and 0 <= output <= load:
@@ -481,7 +493,7 @@ def _draw_system_split(
             usb = f"USB {percent}"
             if len(mac + usb) + 1 > width:
                 mac = f"Mac {load - output:.0f}W"
-    color = theme.warn if output else theme.muted
+    color = theme.warn if any(o.power_mw for o in telemetry.usb_outputs) else theme.muted
     canvas.put_text(x, y, mac, fg=theme.load if fraction is not None else theme.muted, bold=True)
     canvas.put_right(x, y, width, usb, fg=color, bold=True)
     if bar and fraction is not None:
@@ -803,7 +815,7 @@ def _draw_hero_cards(
     sub_y = y_sys + sys_h - fan_rows - 2
     if has_usb and t and meter_h >= 7:
         _draw_system_split(canvas, x_sys + 2, sub_y - (2 if show_load_bar else 1), sys_w - 4,
-                           load_w, t.usb_power_out_w, theme, bar=show_load_bar)
+                           load_w, t, theme, bar=show_load_bar)
     elif meter_h >= 7:
         bar_y = y_sys + 4
         canvas.draw_hbar_gradient(x_sys + 2, bar_y, sys_w - 4, sys_frac, start_fg=theme.load_dim,
@@ -1106,6 +1118,12 @@ def _draw_battery_card(
         _draw_battery_details(canvas, inner_bx, meter_y + 3, level_w, watt_x, watt_w, b, theme)
 
 
+def _numeric_columns(x: int, w: int) -> tuple[int, int]:
+    """Keep the three numeric columns aligned across the two right-hand panels."""
+    width = min(11, max(9, w // 6))
+    return x + w - 2 - 3 * width, width
+
+
 def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState) -> None:
     """Graphical horizontal bar chart of top power consumers (apps + Display + USB-C PowerOut)."""
     theme = state.theme
@@ -1126,7 +1144,6 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
                 label = output.port.label + (" Out" if s.lang == "en" else " 输出")
                 items.append(PowerConsumer(name=label, energy_impact=0.0, kind="hardware", exact_watts=output.power_w))
 
-    h = min(h, max(5, len(items) + 3))
     canvas.draw_box(x, y, w, h, border_fg=theme.border, title=title, title_fg=theme.muted,
                     right_label=right_lbl, right_fg=theme.load)
     inner_x = x + 2
@@ -1144,8 +1161,8 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
 
     # Allocate proportional estimated Watts across process consumers based on Energy Impact share
     total_impact = sum(c.energy_impact for c in items if c.exact_watts is None)
-    usb_total = sum(c.exact_watts for c in items if c.exact_watts is not None)
-    allocatable_w = max(0.0, (load_w or 0.0) - usb_total) if load_w is not None else 0.0
+    measured_w = sum(c.exact_watts for c in items if c.exact_watts is not None)
+    allocatable_w = max(0.0, (load_w or 0.0) - measured_w)
 
     # Compute display weight for sorting & bar scaling
     scored: list[tuple[PowerConsumer, float, Optional[float]]] = []
@@ -1159,17 +1176,44 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
         scored.append((c, weight, est_w))
 
     scored.sort(key=lambda pair: pair[1], reverse=True)
+    detailed = w >= 54 and max_rows >= 5
+    cpu_x, col_w = _numeric_columns(x, w)
+    impact_x = cpu_x + col_w
+    power_x = impact_x + col_w
+    first_y = y + 1
+    if detailed:
+        canvas.put_text(inner_x + 2, first_y, "Consumer" if s.lang == "en" else "耗电项", fg=theme.muted)
+        canvas.put_right(cpu_x, first_y, col_w, "CPU %", fg=theme.muted)
+        canvas.put_right(impact_x, first_y, col_w, "Impact" if s.lang == "en" else "能耗影响", fg=theme.muted)
+        canvas.put_right(power_x, first_y, col_w, "Power" if s.lang == "en" else "功率", fg=theme.muted)
+        header_h = 2 if max_rows >= len(scored) + 2 else 1
+        first_y += header_h
+        max_rows -= header_h
+
     visible = scored[:max_rows]
     top_weight = max((w_val for _, w_val, _ in visible), default=1.0)
     top_weight = max(top_weight, 0.01)
 
-    # Column widths: [dot 2] [name] [bar] [value]
+    # Give each bar its own row only when the whole ranking still fits.
+    stride = min(3, max_rows // len(visible))
     val_w = 11 if inner_w >= 44 else 6
-    name_w = max(12, min(22, int((inner_w - val_w - 4) * 0.48)))
-    bar_w = max(0, inner_w - 2 - name_w - 1 - val_w - 1)
+    if detailed:
+        name_w = cpu_x - inner_x - 3
+        bar_x, bar_w = inner_x + 2, name_w
+        if stride == 1:
+            name_w = min(26, max(13, name_w // 2))
+            bar_x += name_w + 1
+            bar_w -= name_w + 1
+    elif stride > 1:
+        name_w = inner_w - val_w - 3
+        bar_x, bar_w = inner_x + 2, inner_w - 2
+    else:
+        name_w = max(12, min(22, int((inner_w - val_w - 4) * 0.48)))
+        bar_x = inner_x + 2 + name_w + 1
+        bar_w = max(0, inner_w - name_w - val_w - 4)
 
     for idx, (cons, weight, est_w) in enumerate(visible):
-        ry = y + 1 + idx
+        ry = first_y + idx * stride
         if cons.kind == "display":
             c_top, c_bot = theme.accent, theme.accent_dim
         elif cons.kind == "hardware":
@@ -1184,9 +1228,22 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
         name = "WindowServer" if cons.name == "Display / GPU" and snap and snap.components.gpu_w is not None else cons.name
         canvas.put_text(inner_x + 2, ry, truncate_text(name, name_w), fg=theme.text if idx < 3 else theme.muted, bold=(idx == 0))
 
-        bar_x = inner_x + 2 + name_w + 1
-        canvas.draw_hbar_gradient(bar_x, ry, bar_w, weight / top_weight, start_fg=c_bot, end_fg=c_top, track_fg=theme.track)
+        canvas.draw_hbar_gradient(bar_x, ry + int(stride > 1), bar_w, weight / top_weight,
+                                  start_fg=c_bot, end_fg=c_top, track_fg=theme.track,
+                                  track_ch="·" if detailed else "░")
 
+        if detailed:
+            measured = cons.exact_watts is not None
+            cpu = "—" if measured else f"{cons.cpu_percent:.1f}"
+            impact = "—" if measured else f"{cons.energy_impact:.1f}"
+            canvas.put_right(cpu_x, ry, col_w, cpu, fg=theme.muted)
+            canvas.put_right(impact_x, ry, col_w, impact, fg=theme.muted)
+            if measured or est_w is None:
+                val_txt = usb_watts(est_w)
+            else:
+                val_txt = "~" + usb_watts(est_w) if 0 < est_w < 0.1 else f"~{est_w:.1f}W"
+            canvas.put_right(power_x, ry, col_w, val_txt, fg=c_top, bold=idx == 0 or measured)
+            continue
         if cons.exact_watts is not None:
             val_txt = usb_watts(cons.exact_watts)
         elif val_w >= 11:
@@ -1290,19 +1347,32 @@ def _power_scale(values: list[float], h: int) -> tuple[int, float]:
     return zero, limit / extent
 
 
+def _power_y(value: float, zero: int, step: float, floor_w: int = 0) -> int:
+    """Map watts to a Braille pixel, keeping nonzero values off the zero axis."""
+    py = round((zero - (value - floor_w) / step) * 4 + 1.5)
+    if floor_w:
+        return py
+    if value > 0:
+        return min(py, 4 * zero - 1)
+    if value < 0:
+        return max(py, 4 * zero + 4)
+    return py
+
+
 def _draw_power_axes(
     canvas: Canvas, x: int, y: int, w: int, h: int, zero: int, step: float, theme: Theme,
+    *, divisions: int, floor_w: int = 0,
 ) -> None:
     for row in range(h):
         canvas.put_char(x - 1, y + row, "│", fg=theme.border)
     for span, direction in ((zero, 1), (h - 1 - zero, -1)):
         if not span:
             continue
-        ticks = max(1, min(6, span // 3))
+        ticks = 5 if floor_w else max(1, min(6, span // 3))
         for i in range(1, ticks + 1):
             offset = direction * span * i / ticks
             ry = y + zero - round(offset)
-            watts = offset * step
+            watts = floor_w + offset * step
             label = _fmt_clean(watts)
             if len(label) > 4:
                 label = f"{watts:.0f}"
@@ -1313,25 +1383,128 @@ def _draw_power_axes(
                     if canvas.grid[ry][x + col].ch == " ":
                         canvas.put_char(x + col, ry, "·", fg=theme.border)
 
+    if floor_w:
+        canvas.put_right(x - 6, y + h - 1, 4, f"{floor_w}W", fg=theme.muted)
+        canvas.put_char(x - 1, y + h - 1, "┤", fg=theme.border)
+        return
     canvas.put_right(x - 6, y + zero, 4, "0W", bold=True, fg=theme.text, reverse=True)
     canvas.put_char(x - 1, y + zero, "┣", fg=theme.muted, bold=True)
     canvas.draw_hline(x, y + zero, w, "━", fg=theme.muted)
     canvas.put_char(x + w - 1, y + zero, "┫", fg=theme.muted)
     if w >= 32:
-        canvas.put_char(x + w // 2, y + zero, "╋", fg=theme.muted)
+        for i in range(1, divisions):
+            canvas.put_char(x + i * w // divisions, y + zero, "╋", fg=theme.muted)
 
 
-def _history_window(state: DashboardState) -> list[TelemetrySample]:
+def _history_window(state: DashboardState, width: int) -> list[TelemetrySample]:
     """End at the selected sample, leaving unsampled time empty on the left."""
     history = state.history
     if not history:
         return []
     end = state.replay_index if state.replay_index is not None else len(history) - 1
-    start = history[end].timestamp - timedelta(seconds=state.window_sec)
+    start = history[end].timestamp - timedelta(seconds=state.history_duration(width))
     first = end
     while first > 0 and start <= history[first - 1].timestamp <= history[first].timestamp:
         first -= 1
     return history[first:end + 1]
+
+
+def _history_series(samples: list[TelemetrySample]) -> dict[str, list[float]]:
+    return {
+        "input": [pt.input_power_w for pt in samples],
+        "load": [pt.system_load_w for pt in samples],
+        "battery": [pt.net_battery_power_w for pt in samples],
+    }
+
+
+def _draw_window_stats(canvas: Canvas, x: int, y: int, w: int, h: int, state: DashboardState) -> None:
+    """Summarize the same samples as the history plot, including during replay."""
+    theme, s = state.theme, state.strings
+    samples = _history_window(state, canvas.width)
+    title = "POWER STATS (W)" if s.lang == "en" else "功率统计 (W)"
+    span = (samples[-1].timestamp - samples[0].timestamp).total_seconds() if samples else 0
+    count = f"{len(samples)} 个样本"
+    if s.lang == "en":
+        count = "1 sample" if len(samples) == 1 else f"{len(samples)} samples"
+    canvas.draw_box(x, y, w, h, border_fg=theme.border, title=title, title_fg=theme.muted,
+                    right_label=f"{span:.0f}s · {count}" if samples else None, right_fg=theme.muted)
+    if not samples:
+        canvas.put_centered(x + 2, y + h // 2, w - 4, s.chart_waiting, fg=theme.muted)
+        return
+
+    series = _history_series(samples)
+    colors = {"input": theme.accent, "load": theme.load}
+    if not state.is_desktop:
+        colors["battery"] = net_power_color(series["battery"][-1], theme)
+    numbers_x, col_w = _numeric_columns(x, w)
+    trend_x = x + 14
+    trend_w = numbers_x - trend_x - 1
+    headers = ("Min" if s.lang == "en" else "最低", s.chart_avg, s.chart_peak)
+    canvas.put_text(x + 4, y + 1, "Meter" if s.lang == "en" else "项目", fg=theme.muted)
+    canvas.put_centered(trend_x, y + 1, trend_w, "Trend" if s.lang == "en" else "趋势", fg=theme.muted)
+    for i, header in enumerate(headers):
+        canvas.put_right(numbers_x + i * col_w, y + 1, col_w, header, fg=theme.muted)
+
+    # Each sparkline spans its own observed range. Keep real sample spacing.
+    xs = [round((pt.timestamp - samples[0].timestamp).total_seconds() / span * (2 * trend_w - 1))
+          if span else 2 * trend_w - 1 for pt in samples]
+    stride = (h - 3) // len(colors)
+    line_h = min(3, stride - 1)
+    for i, (mode, color) in enumerate(colors.items()):
+        row = y + 2 + (2 * i + 1) * (h - 3) // (2 * len(colors))
+        canvas.put_text(x + 2, row, "■ " + s.chart_mode_label(mode), fg=color, bold=True)
+        values = series[mode]
+        low, high = min(values), max(values)
+        for j, value in enumerate((low, sum(values) / len(values), high)):
+            canvas.put_right(numbers_x + j * col_w, row, col_w, f"{value:.1f}",
+                             fg=color if j == 1 else theme.text, bold=j == 1)
+        spark = BrailleCanvas(trend_w, line_h)
+        ys = [round((high - v) / (high - low) * (spark.px_height - 1))
+              if high > low else spark.px_height // 2 for v in values]
+        spark.set_pixel(xs[0], ys[0], color)
+        for j in range(1, len(values)):
+            spark.draw_line(xs[j - 1], ys[j - 1], xs[j], ys[j], color)
+        spark.blit_to(canvas, trend_x, row - line_h // 2)
+
+
+def _draw_component_history(
+    canvas: Canvas, x: int, y: int, w: int, h: int, samples: list[TelemetrySample],
+    xs: list[int], divisions: int, state: DashboardState,
+) -> None:
+    """Plot the component counters on the main timeline, leaving missing samples blank."""
+    theme, s = state.theme, state.strings
+    series = (
+        ("CPU", [pt.components.cpu_w for pt in samples], theme.accent),
+        ("GPU", [pt.components.gpu_w for pt in samples], theme.load),
+    )
+    title = "COMPONENT POWER (W)" if s.lang == "en" else "组件功率 (W)"
+    canvas.draw_hline(x - 5, y, w + 5, fg=theme.border)
+    canvas.put_text(x - 5, y, f" {title} ", fg=theme.muted, bold=True)
+    plot = BrailleCanvas(w, h - 1)
+    zero, step = _power_scale([v for _, values, _ in series for v in values if v is not None], h - 1)
+    labels = []
+    for name, values, color in series:
+        if all(v is None for v in values):
+            continue
+        prefix = "~" if name == "CPU" and samples[-1].components.cpu_from_processes else ""
+        label = f"{prefix}{values[-1]:.1f}W" if values[-1] is not None else "—"
+        labels.append((f"  ■ {name} {label}  ", color))
+        previous = None
+        for px, value in zip(xs, values):
+            if value is None:
+                previous = None
+                continue
+            py = _power_y(value, zero, step)
+            if previous is None:
+                plot.set_pixel(px, py, color)
+            else:
+                plot.draw_line(*previous, px, py, color)
+            previous = (px, py)
+    cx = x + (w - sum(text_width(label) for label, _ in labels)) // 2
+    for label, color in labels:
+        cx += canvas.put_text(cx, y, label, fg=color, bold=True)
+    plot.blit_to(canvas, x, y + 1)
+    _draw_power_axes(canvas, x, y + 1, w, h - 1, zero, step, theme, divisions=divisions)
 
 
 def _draw_power_history(
@@ -1343,13 +1516,13 @@ def _draw_power_history(
     if battery_flow:
         title = "BATTERY FLOW (W)" if s.lang == "en" else "电池净功率 (W)"
     plot_x, plot_w = x + 7, w - 9
-    visible = _history_window(state)
+    visible = _history_window(state, canvas.width)
     if not visible:
         canvas.draw_box(x, y, w, h, border_fg=theme.border, title=title, title_fg=theme.muted)
         canvas.put_centered(x + 2, y + h // 2, w - 4, s.chart_waiting, fg=theme.muted)
         return
 
-    duration = state.window_sec
+    duration = state.history_duration(canvas.width)
     last = visible[-1].timestamp
     first = last - timedelta(seconds=duration)
     xs = [round((pt.timestamp - first).total_seconds() * (2 * plot_w - 1) / duration) for pt in visible]
@@ -1362,6 +1535,18 @@ def _draw_power_history(
         label = f"{last:%H:%M:%S}" if replay else f"{first:%H:%M:%S}–{last:%H:%M:%S}"
     if replay:
         label = f"{s.replay_badge} {label}"
+    series = _history_series(visible)
+    # A fully idle battery sits at 0 W. On a tall plot, give the active
+    # meters a readable range while keeping the zero reading in the legend.
+    floor_w = span = 0
+    if (canvas.width >= _WIDE_WIDTH and h >= 28 and not scale_modes and not replay
+            and modes[:2] == ("input", "load") and not any(series["battery"])):
+        active = series["input"] + series["load"]
+        low, high = min(active), max(active)
+        span = max(10, math.ceil((high - low + 2) / 10) * 10)
+        floor_w = max(0, round((low + high - span) / 2))
+        if floor_w:
+            label = f"{floor_w}–{floor_w + span}W · {label}"
     canvas.draw_box(x, y, w, h, border_fg=theme.border, title=title, title_fg=theme.muted,
                     right_label=label, right_fg=theme.warn if replay else theme.muted)
     show_bar = h >= 10 and len(modes) == 3
@@ -1370,6 +1555,7 @@ def _draw_power_history(
     plot_y = y + (1 if compact else 2) + int(show_bar)
     time_y = y + h - (2 if h >= 9 else 1)
     plot_h = time_y - plot_y
+    divisions = 2 if plot_w < 120 else (4 if duration % 4 == 0 else 3)
     if compact:
         canvas.put_text(x + w - 5, y, "0s", fg=theme.text, bold=True, reverse=True)
     else:
@@ -1377,45 +1563,47 @@ def _draw_power_history(
         canvas.put_text(x + w - 5, time_y, "    ", fg=theme.muted)
         canvas.put_right(x, time_y, w - 2, "0s", fg=theme.text, bold=True, reverse=True)
         if plot_w >= 32:
-            canvas.put_centered(plot_x, time_y, plot_w, f" -{_fmt_clean(duration / 2)}s ", fg=theme.muted)
+            for i in range(1, divisions):
+                tick = f" -{_fmt_clean(duration * (divisions - i) / divisions)}s "
+                canvas.put_centered(plot_x + i * plot_w // divisions - 5, time_y, 10, tick, fg=theme.muted)
 
-    series = {
-        "input": [pt.input_power_w for pt in visible],
-        "load": [pt.system_load_w for pt in visible],
-        "battery": [pt.net_battery_power_w for pt in visible],
-    }
-    zero, step = _power_scale([v for mode in scale_modes or modes for v in series[mode]], plot_h)
+    if (canvas.width >= _WIDE_WIDTH and plot_h >= 40 and state.chart_mode == "all" and not scale_modes
+            and any(pt.components.cpu_w is not None or pt.components.gpu_w is not None for pt in visible)):
+        detail_h = plot_h // 3
+        plot_h -= detail_h + 1
+        _draw_component_history(canvas, plot_x, time_y - detail_h, plot_w, detail_h, visible, xs, divisions, state)
 
-    def to_y(value: float) -> int:
-        # Reserve the entire zero row for the axis. Keep small nonzero values visible.
-        py = round((zero - value / step) * 4 + 1.5)
-        if value > 0:
-            return min(py, 4 * zero - 1)
-        if value < 0:
-            return max(py, 4 * zero + 4)
-        return py
+    if floor_w:
+        zero, step = plot_h - 1, span / (plot_h - 1)
+    else:
+        zero, step = _power_scale([v for mode in scale_modes or modes for v in series[mode]], plot_h)
 
     plot = BrailleCanvas(plot_w, plot_h)
     for mode in modes:
+        if floor_w and mode == "battery":
+            continue
         values = series[mode]
         color = theme.accent if mode == "input" else theme.load
         if len(visible) == 1:
             if mode == "battery":
                 color = net_power_color(values[0], theme)
-            plot.set_pixel(xs[0], to_y(values[0]), color)
+            plot.set_pixel(xs[0], _power_y(values[0], zero, step, floor_w), color)
         for i in range(1, len(visible)):
             previous, value = values[i - 1], values[i]
             x0, x1 = xs[i - 1], xs[i]
-            y0, y1 = to_y(previous), to_y(value)
+            y0 = _power_y(previous, zero, step, floor_w)
+            y1 = _power_y(value, zero, step, floor_w)
             if mode == "battery":
                 if previous * value < 0:
                     cross = round(x0 + (x1 - x0) * previous / (previous - value))
-                    plot.draw_line(x0, y0, cross, to_y(0), net_power_color(previous, theme))
-                    x0, y0 = cross, to_y(0)
+                    cross_y = _power_y(0, zero, step)
+                    plot.draw_line(x0, y0, cross, cross_y, net_power_color(previous, theme))
+                    x0, y0 = cross, cross_y
                 color = net_power_color(value or previous, theme)
             plot.draw_line(x0, y0, x1, y1, color)
     plot.blit_to(canvas, plot_x, plot_y)
-    _draw_power_axes(canvas, plot_x, plot_y, plot_w, plot_h, zero, step, theme)
+    _draw_power_axes(canvas, plot_x, plot_y, plot_w, plot_h, zero, step, theme,
+                     divisions=divisions, floor_w=floor_w)
 
 
 def _draw_usb_pd_pillars(

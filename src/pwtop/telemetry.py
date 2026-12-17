@@ -304,6 +304,7 @@ class TelemetrySample:
     system_load_w: float
     net_battery_power_w: float
     battery_percent: Optional[float]
+    components: ComponentPower = ComponentPower()
 
     @classmethod
     def from_snapshot(cls, snap: PowerSnapshot) -> TelemetrySample:
@@ -313,6 +314,7 @@ class TelemetrySample:
             system_load_w=snap.effective_system_load_w or 0.0,
             net_battery_power_w=(snap.battery.net_power_w or 0.0) if snap.battery else 0.0,
             battery_percent=snap.battery.level_percent if snap.battery else None,
+            components=snap.components,
         )
 
 
@@ -1200,15 +1202,18 @@ class TopConsumersMonitor:
             return list(self._consumers)
 
     def sample_once(self) -> list[PowerConsumer]:
+        limit = 35
         try:
             res = subprocess.run(
-                ["/usr/bin/top", "-l", "2", "-s", "1", "-n", "35", "-o", "power", "-stats", "pid,command,cpu,power"],
+                ["/usr/bin/top", "-l", "2", "-s", "1", "-n", str(limit), "-o", "power", "-stats", "pid,command,cpu,power"],
                 check=True,
                 capture_output=True,
                 text=True,
                 timeout=6,
             )
-            parsed = parse_macos_top_power(res.stdout)
+            # Keep the whole top sample. The ranking can show more rows in
+            # tall terminals without changing estimates when it is resized.
+            parsed = parse_macos_top_power(res.stdout, limit=limit)
             with self._lock:
                 self._consumers = parsed
             return parsed

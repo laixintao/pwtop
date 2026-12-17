@@ -30,10 +30,9 @@ from .telemetry import (
     render_plain_text_report,
 )
 from .themes import THEMES, Theme, theme_by_name
-from .widgets import DEFAULT_WINDOW_SEC, DashboardState, render_dashboard
+from .widgets import DEFAULT_WINDOW_SEC, WINDOWS_SEC, DashboardState, render_dashboard
 
 _CHART_MODES = ("all", "input", "load", "battery")
-_WINDOWS_SEC = (15, 30, 60, DEFAULT_WINDOW_SEC, 300, 600)
 _DEMO_SCENARIOS = tuple(DemoScenario)
 
 
@@ -79,7 +78,8 @@ class PwtopApp:
         self.is_demo = is_demo
         self.paused = False
         self.chart_mode_index = 0
-        self.window_sec = DEFAULT_WINDOW_SEC
+        self.window_sec: Optional[int] = None
+        self._display_window_sec = DEFAULT_WINDOW_SEC
         self.replay_index: Optional[int] = None  # None follows the latest sample
         self._escape = ""
         self.right_panel_mode = "top"  # "top" | "battery_wave"
@@ -92,7 +92,7 @@ class PwtopApp:
         self.history: list[TelemetrySample] = []
         self.top_consumers: list[PowerConsumer] = []
         # Keep the entire widest window even at the fastest polling rate (0.5s).
-        self.max_history = 2 * _WINDOWS_SEC[-1] + 1
+        self.max_history = 2 * WINDOWS_SEC[-1] + 1
         self._resized = False
         self._running = True
         self._top_monitor: Optional[TopConsumersMonitor] = None if is_demo else TopConsumersMonitor(refresh_sec=3.0)
@@ -211,8 +211,9 @@ class PwtopApp:
             self.interval_sec = 5.0
             self.paused = False
         elif ch in ("+", "=", "-", "_"):
-            index = _WINDOWS_SEC.index(self.window_sec) + (-1 if ch in ("+", "=") else 1)
-            self.window_sec = _WINDOWS_SEC[max(0, min(index, len(_WINDOWS_SEC) - 1))]
+            current = self.window_sec or self._display_window_sec
+            index = WINDOWS_SEC.index(current) + (-1 if ch in ("+", "=") else 1)
+            self.window_sec = WINDOWS_SEC[max(0, min(index, len(WINDOWS_SEC) - 1))]
         elif ch in ("\x1b[D", "\x1bOD", "\x1b[C", "\x1bOC") and self.history:
             latest = len(self.history) - 1
             index = latest if self.replay_index is None else self.replay_index
@@ -247,7 +248,9 @@ class PwtopApp:
             self.show_help = True
 
     def render_frame(self, width: int, height: int, truecolor: bool = True, full_screen: bool = True) -> str:
-        canvas = render_dashboard(width, height, self.build_state())
+        state = self.build_state()
+        self._display_window_sec = state.history_duration(width)
+        canvas = render_dashboard(width, height, state)
         return canvas.render_ansi(truecolor=truecolor, full_screen=full_screen)
 
     def run_interactive(self, truecolor: bool = True) -> int:
