@@ -38,6 +38,7 @@ class ChargeReason(str, Enum):
 class DemoScenario(str, Enum):
     FAST_CHARGING = "charging"
     ON_BATTERY = "battery"
+    USB = "usb"
     FULLY_CHARGED = "full"
     NO_BATTERY = "no_battery"
     MAC_MINI = "mac-mini"
@@ -939,10 +940,16 @@ class DemoTelemetryProvider:
                 ),
             )
 
-        if scenario == DemoScenario.ON_BATTERY:
+        if scenario in (DemoScenario.ON_BATTERY, DemoScenario.USB):
             load_mw = round(16500 + w1 * 3800 + w2 * 1400)
             voltage_mv = int(11840 - w1 * 30)
             current_ma = -round(load_mw * 1000 / voltage_mv)
+            outputs = (USBOutput(PowerPort(3, location="right", device="iPhone"), 7515, 5010, 1500),)
+            if scenario == DemoScenario.USB:
+                outputs += (
+                    USBOutput(PowerPort(1, location="left-back", device="EarPods"), 85, 5000, 17),
+                    USBOutput(PowerPort(2, location="left-front", device="Portable SSD"), 820, 5000, 164),
+                )
             return PowerSnapshot(
                 sample_time=now,
                 mac_model="Mac16,7",
@@ -977,7 +984,7 @@ class DemoTelemetryProvider:
                     system_current_in_ma=0,
                     system_load_mw=load_mw,
                     battery_power_mw=-load_mw,
-                    usb_outputs=(USBOutput(PowerPort(3, location="right", device="iPhone"), 7515, 5010, 1500),),
+                    usb_outputs=outputs,
                 ),
             )
 

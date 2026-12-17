@@ -62,6 +62,9 @@ pwtop --lang zh
 # Demo mode (press 'd' to cycle the scenarios)
 pwtop --demo
 
+# Preview the USB power paths to an iPhone, earphones and an SSD
+pwtop --demo usb
+
 # Preview the M4 Mac mini or Intel Mac mini with simulated readings
 pwtop --demo mac-mini
 pwtop --demo --scenario no_battery
@@ -106,9 +109,14 @@ relative energy impact from macOS `top`. No watts are inferred from process scor
 ### USB-C input and output
 
 On supported MacBooks, INPUT identifies the selected USB-C or MagSafe
-port. USB OUT under SYSTEM shows the power the Mac supplies to each
-accessory, even while the Mac itself is charging. A display can supply
-power to the Mac and carry USB data over the same cable.
+port. Follow the amber line from the bottom of SYSTEM to see the power
+the Mac supplies to each accessory, even while the Mac itself is charging.
+Each branch points to the receiving device. Idle ports and ports awaiting
+a reading have dashed lines. Press Space to freeze the readings and animation.
+
+Try `pwtop --demo usb --once --size 116x40` to see all three devices with
+their icons. Short terminals collapse the diagram to one line per port.
+Icons are selected by device name, with a generic USB plug for unknown devices.
 
 Run `pwtop --plain` to see every reported port, including readings that
 do not fit in the terminal. A Mac powering a phone might report
@@ -223,6 +231,7 @@ make patch   # or make minor / make major
 │       ├── py.typed
 │       ├── telemetry.py
 │       ├── ports.py
+│       ├── usb_flow.py
 │       ├── components.py
 │       ├── smc.py
 │       ├── canvas.py

@@ -10,19 +10,18 @@ from typing import Optional
 from .canvas import BrailleCanvas, Canvas, big_value_width, text_width, truncate_text
 from .components import ComponentPower
 from .i18n import Strings
-from .ports import PowerPort
 from .telemetry import (
     BatteryMetrics,
     ChargeReason,
     PowerConsumer,
     PowerSnapshot,
     PowerStatus,
-    PowerTelemetry,
     TelemetrySample,
     USBPDProfile,
     format_duration,
 )
 from .themes import Color, Theme, lerp_color
+from .usb_flow import draw_usb_flow, flow_height, port_label, usb_watts
 
 DEFAULT_WINDOW_SEC = 120
 _METER_SAMPLES = 180  # Keep the live meters' original averaging window independent of replay.
@@ -237,13 +236,15 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         # Extend the charging path only when there is room above the charts.
         bridge_h = 1 if state.is_desktop else max(1, min(3, body_h - 20))
         hero_h = in_h + bridge_h + batt_h
-        chart_h = body_h - hero_h
+        outputs = snap.telemetry.usb_outputs if snap.telemetry else ()
+        usb_h = flow_height(len(outputs), body_h - hero_h)
+        chart_h = body_h - hero_h - usb_h
 
         # --- Tier 1: Unified Power Topology (INPUT/PD + BATTERY -> SYSTEM) ---
         # Center the circuit once the connecting paths reach about 100 columns.
         hero_w = min(inner_w, 268)
-        _draw_hero_cards(canvas, (width - hero_w) // 2, body_top, hero_w, hero_h, in_h, batt_h, state)
-        cur_y = body_top + hero_h
+        _draw_hero_cards(canvas, (width - hero_w) // 2, body_top, hero_w, hero_h, in_h, batt_h, usb_h, state)
+        cur_y = body_top + hero_h + usb_h
 
         # --- Tier 2: Power History + Top Power Consumers ---
         if chart_h >= 5:
@@ -422,57 +423,6 @@ def _draw_cells(
         canvas.put_right(x, row, w, value, fg=color, bold=True)
 
 
-def _port_label(port: PowerPort, s: Strings) -> str:
-    location = s.port_location(port.location)
-    return f"{port.label} ({location})" if location else port.label
-
-
-def _usb_watts(watts: Optional[float]) -> str:
-    if watts is None:
-        return "—"
-    return f"{watts * 1000:.0f}mW" if 0 < watts < 0.1 else f"{watts:.2f}W"
-
-
-def _draw_usb_outputs(
-    canvas: Canvas, x: int, y: int, w: int, h: int, telemetry: PowerTelemetry, state: DashboardState,
-) -> None:
-    """Show each output within SYSTEM, even when the process list is hidden."""
-    theme, s = state.theme, state.strings
-    outputs = telemetry.usb_outputs
-    total = _usb_watts(telemetry.usb_power_out_w) if len(outputs) > 1 else None
-    canvas.draw_box(x, y, w, h + 1, border_fg=theme.load_dim, title=s.usb_out, title_fg=theme.warn,
-                    right_label=total, right_fg=theme.warn, rounded=True)
-    canvas.put_char(x, y, "├", fg=theme.load_dim)
-    canvas.put_char(x + w - 1, y, "┤", fg=theme.load_dim)
-    x, w = x + 2, w - 4
-    detailed = h >= 1 + 2 * len(outputs)
-    for i, output in enumerate(outputs):
-        row = y + 1 + i * (2 if detailed else 1)
-        if i == h - 2 and len(outputs) > h - 1:
-            rest = len(outputs) - i
-            more = f"+{rest} ports" if s.lang == "en" else f"另有 {rest} 个接口"
-            canvas.put_centered(x, row, w, more, fg=theme.muted)
-            break
-        port = output.port
-        value = _usb_watts(output.power_w)
-        label = _port_label(port, s)
-        device = port.device
-        room = w - len(value) - 1
-        if text_width(label) > room:
-            label = port.label
-            device = " · ".join(filter(None, (s.port_location(port.location), device)))
-        canvas.put_text(x, row, label, fg=theme.text, max_width=room)
-        canvas.put_right(x, row, w, value, fg=theme.warn, bold=True)
-        if detailed:
-            canvas.put_text(x, row + 1, device, fg=theme.muted, max_width=w)
-            if output.voltage_mv is not None and output.current_ma is not None:
-                ma = output.current_ma
-                current = f"{ma}mA" if ma < 1000 else f"{ma / 1000:.2f}A"
-                va = f"{output.voltage_mv / 1000:.2f}V × {current}"
-                if text_width(device) + len(va) + 1 <= w:
-                    canvas.put_right(x, row + 1, w, va, fg=theme.muted)
-
-
 def _draw_hero_cards(
     canvas: Canvas,
     x: int,
@@ -481,6 +431,7 @@ def _draw_hero_cards(
     h: int,
     in_h: int,
     batt_h: int,
+    usb_h: int,
     state: DashboardState,
 ) -> None:
     """Unified Power Topology — all adapter/PD and battery/capacity metrics merged directly into the circuit cards."""
@@ -544,16 +495,8 @@ def _draw_hero_cards(
     show_load_bar = (state.is_desktop or h >= 14) and system_space >= 8
     meter_h = 8 if show_load_bar else min(6, system_space)
     fan_rows = min(len(snap.fans), system_space - meter_h)
-    outputs = t.usb_outputs if t else ()
-    free_rows = system_space - meter_h - fan_rows
-    out_h = 0
-    if outputs and free_rows >= 2:
-        details = any(o.port.device or o.port.location or o.voltage_mv is not None for o in outputs)
-        detailed = details and free_rows > 1 + 2 * len(outputs)
-        out_h = min(free_rows, 1 + len(outputs) * (2 if detailed else 1))
-    # Leave a row below the title when it won't displace a sensor reading.
-    top_gap = int(out_h < free_rows)
-    sys_h = meter_h + fan_rows + out_h + top_gap
+    top_gap = int(meter_h + fan_rows < system_space)
+    sys_h = meter_h + fan_rows + top_gap
     y_sys = y if stacked else y + (h - sys_h) // 2
 
     # =========================================================================
@@ -571,7 +514,7 @@ def _draw_hero_cards(
         name = c.display_name
         w_tag = f"{rated_w:.0f}W" if rated_w > 0 else ""
         if c.input_port:
-            port = _port_label(c.input_port, s)
+            port = port_label(c.input_port, s)
             name = c.input_port.device or name
             # Prefer a physical port and the adapter limit on narrow screens.
             if text_width(in_title + " · " + port) + 9 + 18 > left_w:
@@ -774,7 +717,7 @@ def _draw_hero_cards(
         sys_frac = 0.0
         sys_sub = snap.mac_model
 
-    sub_y = y_sys + sys_h - fan_rows - out_h - 2
+    sub_y = y_sys + sys_h - fan_rows - 2
     if show_load_bar:
         canvas.draw_hbar_gradient(x_sys + 2, sub_y - 1, sys_w - 4, sys_frac, start_fg=theme.load_dim, end_fg=theme.load, track_fg=theme.track)
     if meter_h >= 6:
@@ -801,8 +744,19 @@ def _draw_hero_cards(
                                       theme.accent_dim, theme.accent, theme.track)
         canvas.put_right(fan_x, row, fan_w, value, fg=theme.text if fan.rpm else theme.muted, bold=bool(fan.rpm))
 
-    if out_h and t:
-        _draw_usb_outputs(canvas, x_sys, sub_y + fan_rows + 1, sys_w, out_h, t, state)
+    if t and t.usb_outputs:
+        if usb_h:
+            # In the stacked layout the battery occupies the entire width.
+            # Run around its outside edge to keep the source at SYSTEM.
+            source_x = x + w if stacked else x_sys + sys_w // 2
+            source_y = y_sys + sys_h // 2 if stacked else y_sys + sys_h - 1
+            draw_usb_flow(canvas, x, y + h, usb_h, source_x, source_y, t, state, stacked=stacked)
+        elif y_sys + sys_h < y + h and not stacked:
+            # At minimum height keep the power history and show a one-line output.
+            label = t.usb_outputs[0].port.label if len(t.usb_outputs) == 1 else s.usb_out
+            active = any(o.power_mw for o in t.usb_outputs)
+            line = f"{label} {'←' if active else '┄'} {usb_watts(t.usb_power_out_w)}"
+            canvas.put_centered(x_sys, y_sys + sys_h, sys_w, line, fg=theme.warn if active else theme.muted, bold=True)
 
     # =========================================================================
     # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
@@ -1132,7 +1086,7 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
         canvas.draw_hbar_gradient(bar_x, ry, bar_w, weight / top_weight, start_fg=c_bot, end_fg=c_top, track_fg=theme.track)
 
         if cons.exact_watts is not None:
-            val_txt = _usb_watts(cons.exact_watts)
+            val_txt = usb_watts(cons.exact_watts)
         elif val_w >= 11:
             if est_w is not None:
                 val_txt = f"{cons.energy_impact:4.0f} ~{est_w:3.1f}W"
