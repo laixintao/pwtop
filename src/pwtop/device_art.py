@@ -16,6 +16,14 @@ _AIRPODS = (
     "╰───────╯",
 )
 _AIRPODS_SMALL = (" ◖● ●◗ ", "╭─┸─┸─╮", "╰──•──╯")
+_MAGSAFE_CASE = (
+    "╭───────╮",
+    "├──╴━╶──┤",
+    "│   •   │",
+    "╰───┰───╯",
+    "    ╹    ",
+)
+_MAGSAFE_CASE_SMALL = ("╭─────╮", "├─╴•╶─┤", "╰──┰──╯")
 _PHONE = (
     "  ╭───╮  ",
     "  ┃ ▬ ┃  ",
@@ -96,7 +104,15 @@ _USB = ("         ", "  ╭─────╮", "┌─┤ USB │", "└─┴�
 _USB_SMALL = ("╭─┬───╮", "│▪│USB│", "╰─┴───╯")
 
 
+def is_magsafe_case(name: str) -> bool:
+    # The USB product name can omit AirPods entirely.
+    name = name.casefold()
+    return "magsafe" in name and any(label in name for label in ("charging case", "充电盒", "充電盒"))
+
+
 def device_art(name: str, *, compact: bool = False) -> tuple[str, ...]:
+    if is_magsafe_case(name):
+        return _MAGSAFE_CASE_SMALL if compact else _MAGSAFE_CASE
     name = name.casefold()
     for words, full, small in _ART:
         if any(word in name for word in words):
@@ -111,6 +127,7 @@ def draw_device_art(
     # symbol or status LED when the port actually reports positive power.
     shell = theme.text if active else theme.muted
     phone = art in (_PHONE, _PHONE_SMALL)
+    case = art in (_MAGSAFE_CASE, _MAGSAFE_CASE_SMALL)
     for row, line in enumerate(art):
         screen = phone and 0 < row < len(art) - 1
         for col, ch in enumerate(line):
@@ -122,12 +139,14 @@ def draw_device_art(
                     bg = lerp_color(theme.accent_dim, theme.load_dim, row / (len(art) - 1))
                 elif art == _AIRPODS and ((row == 1 and 2 <= col <= 6) or (row == 3 and 1 <= col <= 7)):
                     bg = theme.track
-                if ch == "ϟ":
+                elif art == _MAGSAFE_CASE and row in (1, 2) and 1 <= col <= 7:
+                    bg = theme.track
+                if ch == "ϟ" or (case and ch in "┰╹"):
                     fg = theme.warn
                 elif ch in "❨❩•":
                     fg = theme.good
                 elif ch in "╱▪▬":
                     fg = 0 if phone else theme.accent
-                elif ch in "◖◗":
+                elif ch in "◖◗" or (case and ch == "━"):
                     fg = theme.muted
             canvas.put_char(x + col, y + row, ch, fg=fg, bg=bg, bold=ch == "ϟ")

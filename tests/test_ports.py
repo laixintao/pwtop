@@ -280,9 +280,26 @@ class TestUSBFlow(unittest.TestCase):
                     self.assertIn(watts, row)
                     self.assertIn("C" + port, row)
 
+    def test_magsafe_case_uses_usb_product_name_and_keeps_port_visible(self):
+        name = "MagSafe Charging Case (USB-C)"
+        port = replace(PHONE, device=name)
+        output = USBOutput(port, 2018, 5197, 388)
+        snap = replace(self.snap, telemetry=replace(self.snap.telemetry, usb_outputs=(output,)))
+        self.assertIn(name, render_plain_text_report(snap))
+        for lang, label in (("en", "MagSafe Case"), ("zh", "MagSafe 充电盒")):
+            text = frame(snap, 112, 34, lang)
+            for line in (*device_art(name), label, "USB-C 3", "2.02W", "5.20V × 388mA"):
+                self.assertIn(line, text)
+            self.assertIn("MagSafe", frame(snap, 80, 24, lang))
+        for compact in (True, False):
+            case = device_art(name, compact=compact)
+            for alias in ("AirPods Pro MagSafe Charging Case", "MAGSAFE 充电盒", "MagSafe 充電盒"):
+                self.assertEqual(device_art(alias, compact=compact), case)
+            self.assertNotEqual(device_art("MagSafe Charger", compact=compact), case)
+
     def test_device_icons_are_distinct_and_fixed_width(self):
         names = ("iPhone", "AirPods Pro", "EarPods", "AirPods Max", "Apple Watch", "SSD", "USB-C Hub",
-                 "Mouse", "Keyboard", "iPad", "Display", "")
+                 "Mouse", "Keyboard", "iPad", "Display", "MagSafe Charging Case (USB-C)", "")
         for compact, w, h in ((True, 7, 3), (False, 9, 5)):
             icons = {device_art(name, compact=compact) for name in names}
             self.assertEqual(len(icons), len(names))

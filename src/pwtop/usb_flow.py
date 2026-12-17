@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 from .canvas import Canvas, text_width
-from .device_art import device_art, draw_device_art
+from .device_art import device_art, draw_device_art, is_magsafe_case
 from .i18n import Strings
 from .ports import PowerPort, USBOutput
 from .telemetry import PowerTelemetry
@@ -48,6 +48,9 @@ def _port_lines(output: USBOutput, s: Strings, width: int) -> tuple[str, str]:
 def _device_name(port: PowerPort, s: Strings, width: int) -> str:
     name = port.device or ("USB 设备" if s.lang == "zh" else "USB device")
     if text_width(name) > width:
+        if is_magsafe_case(name):
+            short = "MagSafe 充电盒" if s.lang == "zh" else "MagSafe Case"
+            return short if text_width(short) <= width else "MagSafe"
         for family in ("AirPods Max", "AirPods", "EarPods", "iPhone", "iPad", "SSD"):
             if family.casefold() in name.casefold() and len(family) <= width:
                 return family
