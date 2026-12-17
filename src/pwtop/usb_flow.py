@@ -96,40 +96,64 @@ def _draw_device(
         canvas.put_right(x, y, w, watts, fg=color, bold=True)
 
 
+def _draw_device_columns(
+    canvas: Canvas, x: int, y: int, w: int, h: int, outputs: tuple[USBOutput, ...], state: DashboardState,
+) -> None:
+    """Compare devices side by side with identical baselines for each field."""
+    s, theme = state.strings, state.theme
+    count = len(outputs)
+    width = (w - 2) // count
+    x += (w - width * count) // 2
+    for i, output in enumerate(outputs):
+        left = x + i * width
+        port = output.port
+        active = (output.power_mw or 0) > 0
+        art = device_art(port.device, compact=h < 9)
+        draw_device_art(canvas, left + (width - len(art[0])) // 2, y, art, active, theme)
+        row = y + len(art)
+        canvas.put_centered(left, row, width, _device_name(port, s, width), fg=theme.text, bold=True)
+        watts = usb_watts(output.power_w)
+        if h == 5:
+            label = f"C{port.number}" if port.number else "USB"
+            watts = f"{label} {watts}"
+        canvas.put_centered(left, row + 1, width, watts, fg=theme.warn if active else theme.muted, bold=True)
+        if h >= 7:
+            label, details = _port_lines(output, s, width)
+            canvas.put_centered(left, row + 2, width, label, fg=theme.text)
+            canvas.put_centered(left, row + 3, width, details, fg=theme.muted)
+
+
 def draw_usb_flow(
-    canvas: Canvas, x: int, y: int, w: int, available: int, telemetry: PowerTelemetry, state: DashboardState,
-) -> int:
-    """Draw down from SYSTEM's bottom edge and return the extra rows used."""
+    canvas: Canvas, x: int, y: int, w: int, gap: int, h: int, telemetry: PowerTelemetry, state: DashboardState,
+) -> None:
+    """Connect SYSTEM to a USB card sharing the battery's top and bottom edges."""
     outputs = telemetry.usb_outputs
-    if not outputs or available < 1:
-        return 0
     theme, s = state.theme, state.strings
     count = len(outputs)
     active = any(o.power_mw for o in outputs)
     color = theme.warn if active else theme.muted
-    rows = next((n for n in (5, 3) if n * count + 3 <= available), 1)
-    boxed = available >= rows * count + 2
-    visible = min(count, available)
-    height = visible * rows + (2 if boxed else 0)
-    gap = min(2, available - height)
-    top = y + gap + 1
     cx = x + w // 2
+    boxed = h > 0
+    if not boxed:
+        # In the stacked layout the available space ends at the battery.
+        h, gap = min(count, gap), max(0, gap - count)
+        if not h:
+            return
+    top = y + gap + 1
     arrow_y = top - 1
     if boxed:
         total = usb_watts(telemetry.usb_power_out_w)
         title = s.usb_out
-        if text_width(title + total) + 5 > w:
-            title = "USB"
         padding = 2 if text_width(title + total) + 9 <= w else 1
-        canvas.draw_box(x, top, w, height, border_fg=theme.warn_dim if active else theme.border)
+        canvas.draw_box(x, top, w, h, border_fg=theme.warn_dim if active else theme.border)
         title_end = x + padding + canvas.put_text(x + padding, top, f" {title} ", fg=color, bold=True)
         meter_x = x + w - padding - len(total) - 2
         canvas.put_text(meter_x, top, f" {total} ", fg=color, bold=True)
         if title_end <= cx < meter_x:
             arrow_y = top
         top += 1
+        h -= 2
 
-    # End the line just above narrow titles, or on the upper border when it fits.
     canvas.put_char(cx, y, "┬", fg=color, bold=True)
     for i in range(arrow_y - y - 1):
         pulse = not state.paused and state.anim_frame % (arrow_y - y) == i
@@ -137,13 +161,19 @@ def draw_usb_flow(
         canvas.put_char(cx, y + i + 1, ch if active else "┆", fg=color, bold=True)
     canvas.put_char(cx, arrow_y, "▼" if active else "┆", fg=color, bold=True)
 
+    if boxed and count > 1 and h >= 5 and w >= 10 * count + 2:
+        _draw_device_columns(canvas, x, top, w, h, outputs, state)
+        return
+
     pad = 2 if w >= 24 else 1
-    for i, output in enumerate(outputs[:visible]):
-        row = top + rows * i
-        if i == visible - 1 and visible < count:
+    rows = 5 if h >= 5 * count else 3 if h >= 3 * count else 1
+    spacing = 1 if count * (rows + 1) <= h else 0
+    top += max(0, (h - rows * count - spacing * (count - 1)) // 2)
+    for i, output in enumerate(outputs[:h]):
+        row = top + i * (rows + spacing)
+        if i == h - 1 and h < count:
             remaining = count - i
             more = f"+{remaining} ports" if s.lang == "en" else f"另有 {remaining} 个接口"
             canvas.put_centered(x, row, w, more, fg=theme.muted)
             break
         _draw_device(canvas, x + pad, row, w - 2 * pad, rows, output, state, boxed and count == 1)
-    return height + gap

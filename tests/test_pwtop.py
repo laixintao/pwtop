@@ -452,15 +452,19 @@ class TestCanvasAndDashboard(unittest.TestCase):
                     system = next(i for i, row in enumerate(rows) if " SYSTEM " in row)
                     left = rows[system].rindex("╭") + 1
                     right = rows[system].rindex("╮")
-                    for gap in (system + 1, system + 5):
-                        self.assertEqual(rows[gap][left:right], " " * (right - left))
-                    icon = rows[system + 3].index(chip[1])
+                    # A short window puts both large meters on the same
+                    # baseline to make room for the USB share and fan readings.
+                    first = system + (2 if scenario == DemoScenario.MAC_MINI else 1)
+                    icon = rows[first + 1].index(chip[1])
                     end = icon + len(chip[1])
-                    for row, line in enumerate(chip, system + 2):
+                    for row, line in enumerate(chip, first):
                         self.assertEqual(rows[row][icon:end + 1], line + " ")
                     self.assertIn("W", rows[4].split("│")[1])
-                    self.assertIn("W", rows[system + 4][end:right])
-                    self.assertRegex(rows[system + 6][left:right], "[█░]")
+                    self.assertIn("W", rows[first + 2][end:right])
+                    if scenario == DemoScenario.MAC_MINI:
+                        self.assertRegex(rows[system + 6][left:right], "[█░]")
+                    else:
+                        self.assertIn("USB ", rows[first + 3][left:right])
 
     def test_plug_shrinks_or_hides_to_preserve_three_digit_wattage(self) -> None:
         snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
@@ -469,9 +473,9 @@ class TestCanvasAndDashboard(unittest.TestCase):
         for width, show_plug in ((80, False), (154, True)):
             with self.subTest(width=width):
                 rows = render_dashboard(width, 34, state).render_ansi(truecolor=False, full_screen=False).splitlines()
-                self.assertEqual("▗ ▖" in rows[2], show_plug)
-                self.assertNotIn("▖ ▗", rows[2])
-                self.assertRegex(rows[4].split("│")[1], r"·   ╵ ?W *$")
+                self.assertEqual("▗ ▖" in rows[3], show_plug)
+                self.assertNotIn("▖ ▗", rows[3])
+                self.assertRegex(rows[5].split("│")[1], r"·   ╵ ?W *$")
 
     def test_battery_readings_stay_with_their_meters(self) -> None:
         for scenario in (DemoScenario.ON_BATTERY, DemoScenario.FAST_CHARGING, DemoScenario.FULLY_CHARGED):
@@ -605,7 +609,7 @@ class TestCanvasAndDashboard(unittest.TestCase):
     def test_charging_path_retains_arrow_and_chart_across_heights(self) -> None:
         snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
         state = DashboardState(snap, [], THEMES[0], Strings("en"))
-        for width, height, gap in ((80, 18, 1), (80, 24, 2), (254, 34, 3)):
+        for width, height, gap in ((80, 18, 1), (80, 24, 1), (254, 34, 3)):
             for phase in range(gap + 1):
                 state.anim_frame = phase
                 frame = render_dashboard(width, height, state).render_ansi(truecolor=False, full_screen=False)
