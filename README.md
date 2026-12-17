@@ -15,6 +15,7 @@ Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powe
 - **Unified 2-Tier Power Topology (Zero Duplication)**:
   - **Input · USB PD (SPR + USB PD 3.1 EPR)** shows live DC input watts, adapter name, negotiated wattage limit, `V / A` gauges, estimated adapter efficiency and USB PD profiles (including `28V / 140W` EPR synthesis).
   - **System power** shows CPU and GPU watts below the whole-Mac reading when the counters are available. The component values are averages over the sampling interval.
+  - **USB-C ports** show where power enters the Mac and how much power each port supplies to attached devices. Supported Macs also report the physical port location and device name.
   - **Battery** shows charge, remaining and full capacity in mAh, health, cycle count, net power, voltage and current. Supported batteries also show pack temperature, individual series cell voltages and the difference between the highest and lowest cell voltages (`ΔV`).
   - **Animated power flow** shows charging in green, direct supply in cyan and battery discharge in amber. Wide terminals give the paths more room and show watts beside the active lines when readings are available. Dashed lines indicate inactive paths.
 - **Power history (`POWER BALANCE`)** plots input, system load and net battery power on the same watt scale. The highlighted `0W` line separates charging above it from discharging below it. Use `←` and `→` to replay samples and `+` and `-` to zoom.
@@ -101,6 +102,28 @@ Available sensors vary by model. A leading `≈` marks a calculated current or a
 wattmeter estimated from the other side of the direct power connection. If neither
 power reading is available, the meters show dashes and TOP CONSUMERS shows
 relative energy impact from macOS `top`. No watts are inferred from process scores.
+
+### USB-C input and output
+
+On supported MacBooks, INPUT identifies the selected USB-C or MagSafe
+port. USB OUT under SYSTEM shows the power the Mac supplies to each
+accessory, even while the Mac itself is charging. A display can supply
+power to the Mac and carry USB data over the same cable.
+
+Run `pwtop --plain` to see every reported port, including readings that
+do not fit in the terminal. A Mac powering a phone might report
+
+```text
+Power input port: USB-C 2 (left front) · Display
+USB output via USB-C 3 (right) · iPhone: 15.129 W (5.124 V × 2.952 A)
+```
+
+Port numbers and locations come from macOS and can vary by model. Output
+watts come from `AppleSmartBattery.PowerOutDetails`. On some Macs these
+readings refresh about once a minute. A dash means the port is supplying
+power but the reading is unavailable. A hub can expose just one reading
+for all its devices. USB output is part of system load and is deducted
+once before estimating app watts in TOP CONSUMERS.
 
 ### Fan speeds
 
@@ -199,6 +222,7 @@ make patch   # or make minor / make major
 │       ├── __main__.py
 │       ├── py.typed
 │       ├── telemetry.py
+│       ├── ports.py
 │       ├── components.py
 │       ├── smc.py
 │       ├── canvas.py
@@ -211,6 +235,7 @@ make patch   # or make minor / make major
     ├── test_components.py
     ├── test_fans_charging.py
     ├── test_power_history.py
+    ├── test_ports.py
     └── test_mac_matrix.py
 ```
 

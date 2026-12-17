@@ -10,12 +10,14 @@ from typing import Optional
 from .canvas import BrailleCanvas, Canvas, big_value_width, text_width, truncate_text
 from .components import ComponentPower
 from .i18n import Strings
+from .ports import PowerPort
 from .telemetry import (
     BatteryMetrics,
     ChargeReason,
     PowerConsumer,
     PowerSnapshot,
     PowerStatus,
+    PowerTelemetry,
     TelemetrySample,
     USBPDProfile,
     format_duration,
@@ -420,6 +422,57 @@ def _draw_cells(
         canvas.put_right(x, row, w, value, fg=color, bold=True)
 
 
+def _port_label(port: PowerPort, s: Strings) -> str:
+    location = s.port_location(port.location)
+    return f"{port.label} ({location})" if location else port.label
+
+
+def _usb_watts(watts: Optional[float]) -> str:
+    if watts is None:
+        return "—"
+    return f"{watts * 1000:.0f}mW" if 0 < watts < 0.1 else f"{watts:.2f}W"
+
+
+def _draw_usb_outputs(
+    canvas: Canvas, x: int, y: int, w: int, h: int, telemetry: PowerTelemetry, state: DashboardState,
+) -> None:
+    """Show each output within SYSTEM, even when the process list is hidden."""
+    theme, s = state.theme, state.strings
+    outputs = telemetry.usb_outputs
+    total = _usb_watts(telemetry.usb_power_out_w) if len(outputs) > 1 else None
+    canvas.draw_box(x, y, w, h + 1, border_fg=theme.load_dim, title=s.usb_out, title_fg=theme.warn,
+                    right_label=total, right_fg=theme.warn, rounded=True)
+    canvas.put_char(x, y, "├", fg=theme.load_dim)
+    canvas.put_char(x + w - 1, y, "┤", fg=theme.load_dim)
+    x, w = x + 2, w - 4
+    detailed = h >= 1 + 2 * len(outputs)
+    for i, output in enumerate(outputs):
+        row = y + 1 + i * (2 if detailed else 1)
+        if i == h - 2 and len(outputs) > h - 1:
+            rest = len(outputs) - i
+            more = f"+{rest} ports" if s.lang == "en" else f"另有 {rest} 个接口"
+            canvas.put_centered(x, row, w, more, fg=theme.muted)
+            break
+        port = output.port
+        value = _usb_watts(output.power_w)
+        label = _port_label(port, s)
+        device = port.device
+        room = w - len(value) - 1
+        if text_width(label) > room:
+            label = port.label
+            device = " · ".join(filter(None, (s.port_location(port.location), device)))
+        canvas.put_text(x, row, label, fg=theme.text, max_width=room)
+        canvas.put_right(x, row, w, value, fg=theme.warn, bold=True)
+        if detailed:
+            canvas.put_text(x, row + 1, device, fg=theme.muted, max_width=w)
+            if output.voltage_mv is not None and output.current_ma is not None:
+                ma = output.current_ma
+                current = f"{ma}mA" if ma < 1000 else f"{ma / 1000:.2f}A"
+                va = f"{output.voltage_mv / 1000:.2f}V × {current}"
+                if text_width(device) + len(va) + 1 <= w:
+                    canvas.put_right(x, row + 1, w, va, fg=theme.muted)
+
+
 def _draw_hero_cards(
     canvas: Canvas,
     x: int,
@@ -491,9 +544,16 @@ def _draw_hero_cards(
     show_load_bar = (state.is_desktop or h >= 14) and system_space >= 8
     meter_h = 8 if show_load_bar else min(6, system_space)
     fan_rows = min(len(snap.fans), system_space - meter_h)
+    outputs = t.usb_outputs if t else ()
+    free_rows = system_space - meter_h - fan_rows
+    out_h = 0
+    if outputs and free_rows >= 2:
+        details = any(o.port.device or o.port.location or o.voltage_mv is not None for o in outputs)
+        detailed = details and free_rows > 1 + 2 * len(outputs)
+        out_h = min(free_rows, 1 + len(outputs) * (2 if detailed else 1))
     # Leave a row below the title when it won't displace a sensor reading.
-    top_gap = int(meter_h + fan_rows < system_space)
-    sys_h = meter_h + fan_rows + top_gap
+    top_gap = int(out_h < free_rows)
+    sys_h = meter_h + fan_rows + out_h + top_gap
     y_sys = y if stacked else y + (h - sys_h) // 2
 
     # =========================================================================
@@ -508,20 +568,23 @@ def _draw_hero_cards(
         in_right_fg = theme.accent
     elif is_conn and c:
         in_title = ("INPUT · USB PD" if profiles else "INPUT · ADAPTER") if s.lang == "en" else ("电源输入 · USB PD" if profiles else "电源输入 · 适配器")
-        max_right_w = max(12, left_w - text_width(in_title) - 11)
-        if c.display_name:
-            w_tag = f"{rated_w:.0f}W" if rated_w > 0 else ""
-            raw_name = c.display_name
-            if w_tag and w_tag not in raw_name:
-                suffix = f" · {w_tag}"
-                name_budget = max(8, max_right_w - text_width(suffix))
-                if text_width(raw_name) > name_budget:
-                    raw_name = raw_name.replace(" Power Adapter", " Adapter")
-                in_right: Optional[str] = f"{truncate_text(raw_name, name_budget)}{suffix}"
-            else:
-                if text_width(raw_name) > max_right_w:
-                    raw_name = raw_name.replace(" Power Adapter", " Adapter")
-                in_right = truncate_text(raw_name, max_right_w)
+        name = c.display_name
+        w_tag = f"{rated_w:.0f}W" if rated_w > 0 else ""
+        if c.input_port:
+            port = _port_label(c.input_port, s)
+            name = c.input_port.device or name
+            # Prefer a physical port and the adapter limit on narrow screens.
+            if text_width(in_title + " · " + port) + 9 + 18 > left_w:
+                in_title = "INPUT" if s.lang == "en" else "电源输入"
+            in_title += " · " + port
+        max_right_w = min(left_w // 2, left_w - text_width(in_title) - 9)
+        if name:
+            suffix = f" · {w_tag}" if w_tag and w_tag not in name else ""
+            if text_width(name + suffix) > max_right_w:
+                name = name.replace(" Power Adapter", " Adapter")
+                suffix = f" {w_tag}" if suffix else ""
+            name_budget = max_right_w - len(suffix)
+            in_right = truncate_text(name, name_budget) + suffix if name_budget >= 3 else w_tag
         elif c.model and rated_w > 0:
             in_right = truncate_text(f"{c.model} · {rated_w:.0f}W", max_right_w)
         elif rated_w > 0:
@@ -711,7 +774,7 @@ def _draw_hero_cards(
         sys_frac = 0.0
         sys_sub = snap.mac_model
 
-    sub_y = y_sys + sys_h - fan_rows - 2
+    sub_y = y_sys + sys_h - fan_rows - out_h - 2
     if show_load_bar:
         canvas.draw_hbar_gradient(x_sys + 2, sub_y - 1, sys_w - 4, sys_frac, start_fg=theme.load_dim, end_fg=theme.load, track_fg=theme.track)
     if meter_h >= 6:
@@ -737,6 +800,9 @@ def _draw_hero_cards(
             canvas.draw_hbar_gradient(fan_x + label_w + 1, row, bar_w, fan.rpm / fan.maximum,
                                       theme.accent_dim, theme.accent, theme.track)
         canvas.put_right(fan_x, row, fan_w, value, fg=theme.text if fan.rpm else theme.muted, bold=bool(fan.rpm))
+
+    if out_h and t:
+        _draw_usb_outputs(canvas, x_sys, sub_y + fan_rows + 1, sys_w, out_h, t, state)
 
     # =========================================================================
     # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
@@ -1004,9 +1070,11 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
 
     # Combine process energy consumers + measured USB-C PowerOut hardware consumers
     items: list[PowerConsumer] = list(state.consumers)
-    usb_out_w = snap.telemetry.usb_power_out_w if (snap and snap.telemetry) else None
-    if usb_out_w is not None and usb_out_w >= 0.05:
-        items.append(PowerConsumer(name="USB-C Out", energy_impact=0.0, kind="hardware", exact_watts=usb_out_w))
+    if snap and snap.telemetry:
+        for output in snap.telemetry.usb_outputs:
+            if output.power_mw is not None and output.power_mw > 0:
+                label = output.port.label + (" Out" if s.lang == "en" else " 输出")
+                items.append(PowerConsumer(name=label, energy_impact=0.0, kind="hardware", exact_watts=output.power_w))
 
     if not items:
         canvas.put_centered(
@@ -1063,17 +1131,15 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
         bar_x = inner_x + 2 + name_w + 1
         canvas.draw_hbar_gradient(bar_x, ry, bar_w, weight / top_weight, start_fg=c_bot, end_fg=c_top, track_fg=theme.track)
 
-        if val_w >= 11:
-            if cons.exact_watts is not None:
-                val_txt = f" {cons.exact_watts:4.1f}W"
-            elif est_w is not None:
+        if cons.exact_watts is not None:
+            val_txt = _usb_watts(cons.exact_watts)
+        elif val_w >= 11:
+            if est_w is not None:
                 val_txt = f"{cons.energy_impact:4.0f} ~{est_w:3.1f}W"
             else:
                 val_txt = f"{cons.energy_impact:5.1f}"
         else:
-            if cons.exact_watts is not None:
-                val_txt = f"{cons.exact_watts:.1f}W"
-            elif est_w is not None:
+            if est_w is not None:
                 val_txt = f"~{est_w:.1f}W"
             else:
                 val_txt = f"{cons.energy_impact:.0f}"

@@ -98,6 +98,20 @@ class Strings:
         return self._t("整机负载", "System")
 
     @property
+    def usb_out(self) -> str:
+        return self._t("对外供电", "USB OUT")
+
+    def port_location(self, location: str) -> str:
+        name = location.replace("-", " ")
+        if self.lang == "en":
+            return name
+        return {
+            "left-front": "左前", "left-back": "左后", "left": "左侧",
+            "right-front": "右前", "right-back": "右后", "right": "右侧",
+            "front": "前侧", "back": "后侧",
+        }.get(location, name)
+
+    @property
     def node_battery(self) -> str:
         return self._t("内置电池", "Battery")
 

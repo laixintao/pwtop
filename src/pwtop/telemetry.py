@@ -13,6 +13,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from .components import ComponentPower, ComponentSampler
+from .ports import PowerPort, USBOutput, read_ports, usb_outputs
 from .smc import FanSpeed, read_battery_sensors, read_fans, read_power_sensors, valid_cells
 
 
@@ -80,6 +81,7 @@ class ChargerMetrics:
     slow_charging_reason: Optional[int] = None
     thermal_limit_time: Optional[int] = None
     thermal_limit_observed: bool = False
+    input_port: Optional[PowerPort] = None
 
     @property
     def display_name(self) -> Optional[str]:
@@ -114,7 +116,7 @@ class PowerTelemetry:
     system_load_mw: Optional[int] = None
     battery_power_mw: Optional[int] = None
     adapter_efficiency: Optional[float] = None
-    usb_power_out_mw: Optional[int] = None
+    usb_outputs: tuple[USBOutput, ...] = ()
     input_sensor: Optional[str] = None
     load_sensor: Optional[str] = None
 
@@ -172,8 +174,14 @@ class PowerTelemetry:
         return None if self.battery_power_mw is None else self.battery_power_mw / 1000.0
 
     @property
+    def usb_power_out_mw(self) -> Optional[int]:
+        readings = [output.power_mw for output in self.usb_outputs if output.power_mw is not None]
+        return sum(readings) if readings and len(readings) == len(self.usb_outputs) else None
+
+    @property
     def usb_power_out_w(self) -> Optional[float]:
-        return None if self.usb_power_out_mw is None else self.usb_power_out_mw / 1000.0
+        mw = self.usb_power_out_mw
+        return None if mw is None else mw / 1000.0
 
 
 @dataclass(frozen=True)
@@ -371,22 +379,11 @@ def _charger_counter(value: Any) -> Optional[int]:
     return None
 
 
-def _parse_telemetry(battery_dict: dict[str, Any]) -> Optional[PowerTelemetry]:
-    raw_power_out = battery_dict.get("PowerOutDetails")
-    usb_out_mw: Optional[int] = None
-    if isinstance(raw_power_out, list):
-        total_out = 0
-        for port in raw_power_out:
-            if isinstance(port, dict):
-                pw = _opt_int(port.get("Watts")) or _opt_int(port.get("FilteredPower"))
-                if pw and pw > 0:
-                    total_out += pw
-        if total_out > 0:
-            usb_out_mw = total_out
-
+def _parse_telemetry(battery_dict: dict[str, Any], ports: tuple[PowerPort, ...]) -> Optional[PowerTelemetry]:
+    outputs = usb_outputs(battery_dict, ports)
     raw_telemetry = battery_dict.get("PowerTelemetryData")
     telemetry: Optional[PowerTelemetry] = None
-    if isinstance(raw_telemetry, dict) or usb_out_mw is not None:
+    if isinstance(raw_telemetry, dict) or outputs:
         raw_t = raw_telemetry if isinstance(raw_telemetry, dict) else {}
         input_mw = _opt_int(raw_t.get("SystemPowerIn"))
         # AdapterEfficiencyLoss is the difference between these energy estimates.
@@ -403,7 +400,7 @@ def _parse_telemetry(battery_dict: dict[str, Any]) -> Optional[PowerTelemetry]:
             system_load_mw=_opt_int(raw_t.get("SystemLoad")),
             battery_power_mw=signed(raw_t.get("BatteryPower")),
             adapter_efficiency=efficiency,
-            usb_power_out_mw=usb_out_mw,
+            usb_outputs=outputs,
         )
     return telemetry
 
@@ -413,9 +410,11 @@ def parse_battery_dict(
     mac_model: str,
     chip_name: Optional[str] = None,
     sample_time: Optional[datetime.datetime] = None,
+    *,
+    ports: tuple[PowerPort, ...] = (),
 ) -> PowerSnapshot:
     now = sample_time or datetime.datetime.now().astimezone()
-    telemetry = _parse_telemetry(battery_dict) if battery_dict else None
+    telemetry = _parse_telemetry(battery_dict, ports) if battery_dict else None
     if not battery_dict or battery_dict.get("BatteryInstalled") is False:
         return PowerSnapshot(
             sample_time=now,
@@ -615,7 +614,9 @@ def parse_battery_dict(
                 profiles.sort(key=lambda p: (p.max_voltage_mv or 0, p.max_current_ma or 0))
 
         capable = battery_dict.get("ExternalChargeCapable")
+        inputs = [p for p in ports if p.is_input and p.connected is not False]
         charger = ChargerMetrics(
+            input_port=inputs[0] if len(inputs) == 1 else None,
             name=_clean_str(adapter.get("Name")),
             description=_clean_str(adapter.get("Description")),
             manufacturer=_clean_str(adapter.get("Manufacturer")),
@@ -647,6 +648,8 @@ def parse_ioreg_plist(
     mac_model: str,
     chip_name: Optional[str] = None,
     sample_time: Optional[datetime.datetime] = None,
+    *,
+    ports: tuple[PowerPort, ...] = (),
 ) -> PowerSnapshot:
     # Desktop Macs (Mac mini / Studio / iMac / Mac Pro) and macOS VMs have no AppleSmartBattery
     # node, so `ioreg -a -r -c AppleSmartBattery` exits 0 with empty stdout.
@@ -654,11 +657,16 @@ def parse_ioreg_plist(
         return parse_battery_dict(None, mac_model=mac_model, chip_name=chip_name, sample_time=sample_time)
     batteries = plistlib.loads(raw_bytes)
     first = batteries[0] if isinstance(batteries, list) and batteries else (batteries if isinstance(batteries, dict) else None)
-    return parse_battery_dict(first, mac_model=mac_model, chip_name=chip_name, sample_time=sample_time)
+    return parse_battery_dict(first, mac_model=mac_model, chip_name=chip_name, sample_time=sample_time, ports=ports)
 
 
 def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[PowerConsumer]] = None) -> str:
     """Renders a detailed plain-text macOS power & charger report."""
+    def port_text(port: PowerPort) -> str:
+        position = f" ({port.location.replace('-', ' ')})" if port.location else ""
+        device = f" · {port.device}" if port.device else ""
+        return port.label + position + device
+
     lines: list[str] = []
     lines.append(f"Sample time: {snapshot.sample_time.astimezone().isoformat(timespec='seconds')}")
     lines.append(f"Mac model: {snapshot.mac_model}")
@@ -669,11 +677,22 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
         suffix = f" ({', '.join(details)})" if details else ""
         lines.append(f"Fan {fan.number}: {fan.rpm} RPM{suffix}")
 
+    t = snapshot.telemetry or PowerTelemetry()
+    if snapshot.charger and snapshot.charger.input_port and snapshot.is_external_connected:
+        lines.append(f"Power input port: {port_text(snapshot.charger.input_port)}")
+    for output in t.usb_outputs:
+        watts = quantity(output.power_w, "W", precision=3)
+        details = ""
+        if output.voltage_mv is not None and output.current_ma is not None:
+            details = f" ({output.voltage_mv / 1000:.3f} V × {output.current_ma / 1000:.3f} A)"
+        lines.append(f"USB output via {port_text(output.port)}: {watts}{details}")
+    if len(t.usb_outputs) > 1 and t.usb_power_out_w is not None:
+        lines.append(f"Total USB output: {quantity(t.usb_power_out_w, 'W', precision=3)}")
+
     if not snapshot.battery or not snapshot.battery.is_installed:
         if snapshot.chip_name:
             lines.append(f"Processor: {snapshot.chip_name}")
         lines.append("Power source: AC (no internal battery)")
-        t = snapshot.telemetry or PowerTelemetry()
         src_in = t.input_sensor or ("estimated from load" if not t.system_power_in_w and t.system_load_w else None)
         src_load = t.load_sensor or ("estimated from input" if not t.system_load_w and t.system_power_in_w else None)
         for label, value, source in (
@@ -724,7 +743,6 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
 
     if snapshot.is_external_connected:
         c = snapshot.charger or ChargerMetrics()
-        t = snapshot.telemetry or PowerTelemetry()
         lines.append("")
         lines.append(f"Charger device: {c.display_name or 'Not available'}")
         lines.append(f"Charger manufacturer: {c.manufacturer or 'Not available'}")
@@ -797,7 +815,8 @@ class SystemTelemetryProvider:
             capture_output=True,
             timeout=10,
         )
-        snap = parse_ioreg_plist(res.stdout, mac_model=self.mac_model, chip_name=self.chip_name)
+        snap = parse_ioreg_plist(res.stdout, mac_model=self.mac_model, chip_name=self.chip_name,
+                                 ports=read_ports() if res.stdout.strip() else ())
         # A nonzero cumulative counter alone does not indicate a current limit.
         previous = self._thermal_time
         self._thermal_time = snap.charger.thermal_limit_time if snap.charger else None
@@ -893,6 +912,7 @@ class DemoTelemetryProvider:
                     design_capacity_mah=8579,
                 ),
                 charger=ChargerMetrics(
+                    input_port=PowerPort(2, location="left-front", is_input=True),
                     name="96W USB-C Power Adapter",
                     description="pd charger",
                     manufacturer="Apple Inc.",
@@ -915,7 +935,7 @@ class DemoTelemetryProvider:
                     system_load_mw=load_mw,
                     battery_power_mw=net_mw,
                     adapter_efficiency=0.90,
-                    usb_power_out_mw=820,
+                    usb_outputs=(USBOutput(PowerPort(3, location="right", device="SSD"), 820, 5000, 164),),
                 ),
             )
 
@@ -957,6 +977,7 @@ class DemoTelemetryProvider:
                     system_current_in_ma=0,
                     system_load_mw=load_mw,
                     battery_power_mw=-load_mw,
+                    usb_outputs=(USBOutput(PowerPort(3, location="right", device="iPhone"), 7515, 5010, 1500),),
                 ),
             )
 
