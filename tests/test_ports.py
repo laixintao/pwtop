@@ -7,13 +7,13 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from pwtop.canvas import text_width
+from pwtop.device_art import device_art
 from pwtop.i18n import Strings
 from pwtop.ports import PowerPort, USBOutput, _locations, read_ports
 from pwtop.telemetry import (
     DemoScenario, DemoTelemetryProvider, PowerConsumer, parse_battery_dict, render_plain_text_report,
 )
 from pwtop.themes import THEMES
-from pwtop.usb_flow import device_art
 from pwtop.widgets import DashboardState, render_dashboard
 
 
@@ -156,68 +156,110 @@ class TestUSBFlow(unittest.TestCase):
     def setUp(self):
         self.snap = DemoTelemetryProvider.make_snapshot(DemoScenario.USB)
 
-    def test_branches_start_at_system_and_end_at_devices_above_history(self):
-        rows = frame(self.snap, 116, 40).splitlines()
-        start = next(i for i, row in enumerate(rows) if "┬" in row)
-        source = rows[start].index("┬")
-        self.assertGreater(source, next(row for row in rows if " SYSTEM " in row).rindex("╭"))
-        heading = next(i for i, row in enumerate(rows) if "USB OUT" in row)
-        chart = next(i for i, row in enumerate(rows) if "POWER BALANCE" in row)
-        self.assertIn("8.42W", rows[heading])
-        targets = [i for i, row in enumerate(rows) if "◀" in row]
-        self.assertEqual(len(targets), 3)
-        self.assertEqual([rows[i][source] for i in targets], ["┫", "┫", "╯"])
-        for i, name, reading in zip(targets, ("iPhone", "EarPods", "Portable SSD"), ("7.51W", "85mW", "0.82W")):
-            self.assertTrue(start < heading < i < chart)
-            self.assertIn(name, rows[i - 1])
-            self.assertIn(reading, rows[i - 1])
-            self.assertIn("USB-C", rows[i])
-            self.assertIn("V × ", rows[i + 1])
-            for j, line in enumerate(device_art(name), -1):
-                self.assertIn(line, rows[i + j])
+    def test_output_card_aligns_with_system_and_leaves_history_under_battery(self):
+        def edges(row):
+            return tuple(text_width(row[:row.rindex(c)]) for c in "╭╮")
 
-    def test_pulses_move_toward_phone_and_freeze_while_paused(self):
+        for width, height in ((80, 24), (95, 34), (116, 40), (154, 42), (320, 40)):
+            for lang, system, usb in (("en", " SYSTEM ", "USB OUT"), ("zh", "整机负载", "对外供电")):
+                with self.subTest(width=width, lang=lang):
+                    rows = frame(self.snap, width, height, lang).splitlines()
+                    source = next(row for row in rows if system in row)
+                    target = next(row for row in rows if usb in row)
+                    self.assertEqual(edges(source), edges(target))
+                    self.assertIn("8.42W", target)
+                    self.assertFalse(any("◀" in row for row in rows))
+        rows = frame(self.snap, 116, 40).splitlines()
+        chart = next(i for i, row in enumerate(rows) if "POWER BALANCE" in row)
+        consumers = next(i for i, row in enumerate(rows) if "TOP CONSUMERS" in row)
+        self.assertLess(chart, next(i for i, row in enumerate(rows) if "Portable SSD" in row))
+        self.assertEqual(rows[consumers].rindex("╭"), rows[1].rindex("╭"))
+
+    def test_tall_narrow_history_sits_beside_devices(self):
+        rows = frame(self.snap, 80, 40).splitlines()
+        chart = next(i for i, row in enumerate(rows) if "POWER BALANCE" in row)
+        usb_x = next(row.rindex("╭") for row in rows if "USB OUT" in row)
+        self.assertEqual(rows[chart].index("╮"), usb_x - 2)
+        for device, watts, port in (("iPhone", "7.51W", 3), ("AirPods", "85mW", 1), ("SSD", "0.82W", 2)):
+            i = next(i for i, row in enumerate(rows) if device in row)
+            self.assertIn(watts, rows[i + 1][usb_x:])
+            self.assertIn(f"USB-C {port}", rows[i + 2][usb_x:])
+
+    def test_portraits_line_up_with_name_port_and_readings(self):
+        for height, compact in ((34, True), (40, False)):
+            rows = frame(self.snap, 116, height).splitlines()
+            header = next(i for i, row in enumerate(rows) if "USB OUT" in row)
+            for output in self.snap.telemetry.usb_outputs:
+                name = output.port.device
+                i = next(i for i, row in enumerate(rows) if name in row)
+                self.assertGreater(i, header)
+                self.assertIn({3: "7.51W", 1: "85mW", 2: "0.82W"}[output.port.number], rows[i])
+                self.assertIn(output.port.label, rows[i + 1])
+                self.assertIn("V × ", rows[i + 2])
+                for j, line in enumerate(device_art(name, compact=compact), 0 if compact else -1):
+                    self.assertIn(line, rows[i + j])
+
+    def test_pulses_move_down_toward_phone_and_freeze_while_paused(self):
         snap = parse_battery_dict(BATTERY, "Mac", ports=(DISPLAY, PHONE))
         state = DashboardState(snap, [], THEMES[0], Strings("en"))
 
         def branch(phase):
             state.anim_frame = phase
             rows = render_dashboard(116, 34, state).render_ansi(truecolor=False, full_screen=False).splitlines()
-            return next(row for row in rows if "◀" in row)
+            end = next(i for i, row in enumerate(rows) if "USB OUT" in row)
+            col = rows[end].rindex("▼")
+            return "".join(row[col] for row in rows[end - 3:end + 1])
 
-        pulse = branch(0).rindex("●")
-        self.assertEqual(branch(1)[pulse - 1], "●")
+        self.assertEqual(branch(0), "┬●┃▼")
+        self.assertEqual(branch(1), "┬┃●▼")
         state.paused = True
-        self.assertEqual(branch(2), branch(9))
-        self.assertIn("◀━━", branch(2))
+        self.assertEqual(branch(0), "┬┃┃▼")
+        self.assertEqual(branch(1), branch(0))
 
     def test_inactive_ports_have_no_flow_and_missing_power_is_distinct_from_zero(self):
         outputs = (USBOutput(PHONE, 0), USBOutput(PowerPort(1)))
         snap = replace(self.snap, telemetry=replace(self.snap.telemetry, usb_outputs=outputs))
-        diagram = frame(snap).split("USB OUT", 1)[1].split("POWER BALANCE", 1)[0]
-        self.assertEqual(sum("┄┄" in row for row in diagram.splitlines()), 2)
+        rows = frame(snap).splitlines()
+        header = next(i for i, row in enumerate(rows) if "USB OUT" in row)
+        x = rows[header].rindex("╭")
+        diagram = "\n".join(row[x:] for row in rows[header - 2:header + 12])
+        self.assertIn("┆", diagram)
         self.assertIn("0.00W", diagram)
-        self.assertIn("—", diagram)
-        self.assertNotIn("◀", diagram)
-        self.assertNotIn("●", diagram)
+        self.assertIn("—", next(row for row in diagram.splitlines() if "USB device" in row))
+        for glyph in ("▼", "●", "ϟ"):
+            self.assertNotIn(glyph, diagram)
 
-    def test_compact_branches_leave_room_for_history(self):
+    def test_only_powered_icons_light_up(self):
+        phone, buds, _ = self.snap.telemetry.usb_outputs
+        for theme in THEMES:
+            for active in (True, False):
+                outputs = (phone, replace(buds, power_mw=None)) if active else (replace(phone, power_mw=0), buds)
+                snap = replace(self.snap, telemetry=replace(self.snap.telemetry, usb_outputs=outputs))
+                canvas = render_dashboard(116, 34, DashboardState(snap, [], theme, Strings("en")))
+                led = next(c for row in canvas.grid for c in row if c.ch == "•")
+                self.assertEqual(led.fg, theme.muted if active else theme.good)
+                self.assertEqual(any(c.ch == "ϟ" for row in canvas.grid for c in row), active)
+
+    def test_compact_ports_leave_room_for_history(self):
         for width in (52, 80, 116):
             for lang, chart in (("en", "POWER BALANCE"), ("zh", "功率收支")):
                 rows = frame(self.snap, width, 24, lang).splitlines()
                 self.assertTrue(all(text_width(row) == width for row in rows))
                 self.assertTrue(any(chart in row for row in rows))
-                branches = [row for row in rows if "◀" in row]
-                self.assertEqual(len(branches), 3)
-                self.assertEqual(len({text_width(row.split("◀")[0]) for row in branches}), 1)
-                if width == 52:
-                    self.assertTrue(any(row.endswith("├╮") for row in rows))
+                for name, port, watts in (("iPhone", "3", "7.51W"), ("AirPods", "1", "85mW"), ("SSD", "2", "0.82W")):
+                    row = next(row for row in rows if name in row)
+                    self.assertIn(watts, row)
+                    self.assertIn(("C" if width < 116 else "USB-C ") + port, row)
 
     def test_device_icons_are_distinct_and_fixed_width(self):
-        names = ("iPhone", "EarPods", "AirPods Max", "SSD", "Mouse", "Keyboard", "iPad", "Display", "")
-        self.assertEqual(len({device_art(name) for name in names}), len(names))
+        names = ("iPhone", "AirPods Pro", "EarPods", "AirPods Max", "Apple Watch", "SSD", "USB-C Hub",
+                 "Mouse", "Keyboard", "iPad", "Display", "")
+        for compact, w, h in ((True, 7, 3), (False, 9, 5)):
+            icons = {device_art(name, compact=compact) for name in names}
+            self.assertEqual(len(icons), len(names))
+            for art in icons:
+                self.assertEqual([text_width(line) for line in art], [w] * h)
         self.assertEqual(device_art("iPhone"), device_art("IPHONE 15 Pro"))
+        self.assertEqual(device_art("AirPods"), device_art("AirPods Pro 2 Charging Case"))
         self.assertEqual(device_art("EarPods"), device_art("有线耳机"))
         self.assertEqual(device_art("unrecognized"), device_art(""))
-        for name in names:
-            self.assertEqual([text_width(line) for line in device_art(name)], [7, 7, 7])

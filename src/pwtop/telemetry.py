@@ -947,7 +947,7 @@ class DemoTelemetryProvider:
             outputs = (USBOutput(PowerPort(3, location="right", device="iPhone"), 7515, 5010, 1500),)
             if scenario == DemoScenario.USB:
                 outputs += (
-                    USBOutput(PowerPort(1, location="left-back", device="EarPods"), 85, 5000, 17),
+                    USBOutput(PowerPort(1, location="left-back", device="AirPods Pro"), 85, 5000, 17),
                     USBOutput(PowerPort(2, location="left-front", device="Portable SSD"), 820, 5000, 164),
                 )
             return PowerSnapshot(

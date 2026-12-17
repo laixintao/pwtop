@@ -60,7 +60,8 @@ class TestPowerHistory(unittest.TestCase):
                 self.assertEqual(cell.fg, color)
                 self.assertIn(cell.ch, "⠁⠈⠉⠂⠐⠒⠄⠠⠤⡀⢀⣀")
 
-        bar = next(row for row in canvas.grid if any(c.ch == "╺" for c in row))
+        # The chip pins in SYSTEM also contain ╺. Sample the actual share bar.
+        bar = next(row for row in canvas.grid if "Δ 2.0W" in "".join(c.ch for c in row))
         colors = [c.fg for c in bar if c.ch in "━╺"]
         for color, watts in ((VIVID.load, 38), (VIVID.good, 46), (VIVID.border, 2)):
             self.assertAlmostEqual(colors.count(color) / len(colors), watts / 86, delta=1 / len(colors))

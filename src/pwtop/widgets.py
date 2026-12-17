@@ -21,7 +21,7 @@ from .telemetry import (
     format_duration,
 )
 from .themes import Color, Theme, lerp_color
-from .usb_flow import draw_usb_flow, flow_height, port_label, usb_watts
+from .usb_flow import draw_usb_flow, port_label, usb_watts
 
 DEFAULT_WINDOW_SEC = 120
 _METER_SAMPLES = 180  # Keep the live meters' original averaging window independent of replay.
@@ -227,43 +227,56 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         inner_w = width - 2
         gap = 1
 
-        # 2 crisp visual tiers (zero duplicated hardware cards):
-        # 1) Unified Power Topology (Left: INPUT·ADAPTER·USB PD over BATTERY; Right: SYSTEM)
-        #    with animated vertical CHG bridge & mirrored S-pipes into SYSTEM
-        # 2) Lower Half: Power History (left) + Top Consumers Bar Chart (right, `v` toggles Battery Flow)
+        split = inner_w >= 88 or (state.is_desktop and inner_w >= 78)
+        flow = split and not state.is_desktop and state.right_panel_mode == "battery_wave"
         in_h = 6 if body_h >= 24 else 5
         batt_h = 5 if state.is_desktop or body_h < 18 else 7
         # Extend the charging path only when there is room above the charts.
         bridge_h = 1 if state.is_desktop else max(1, min(3, body_h - 20))
         hero_h = in_h + bridge_h + batt_h
-        outputs = snap.telemetry.usb_outputs if snap.telemetry else ()
-        usb_h = flow_height(len(outputs), body_h - hero_h)
-        chart_h = body_h - hero_h - usb_h
 
-        # --- Tier 1: Unified Power Topology (INPUT/PD + BATTERY -> SYSTEM) ---
-        # Center the circuit once the connecting paths reach about 100 columns.
+        # --- Tier 1: Unified Power Topology (INPUT/PD + BATTERY -> SYSTEM -> USB) ---
+        # Reserve at least five rows for history. Paired plots share a top
+        # edge, so keep long accessory lists compact in that view.
         hero_w = min(inner_w, 268)
-        _draw_hero_cards(canvas, (width - hero_w) // 2, body_top, hero_w, hero_h, in_h, batt_h, usb_h, state)
-        cur_y = body_top + hero_h + usb_h
+        max_h = min(body_h - 5, hero_h + 8) if flow else body_h - 5
+        extra_h, sys_x = _draw_hero_cards(
+            canvas, (width - hero_w) // 2, body_top, hero_w, hero_h, in_h, batt_h, max_h, state,
+        )
+        chart_h = body_h - hero_h - extra_h
+        cur_y = body_top + hero_h + extra_h
 
         # --- Tier 2: Power History + Top Power Consumers ---
         if chart_h >= 5:
-            split = inner_w >= 88 or (state.is_desktop and inner_w >= 78)
-            flow = split and not state.is_desktop and state.right_panel_mode == "battery_wave"
             modes = ("input", "load") if state.is_desktop or flow else ("input", "load", "battery")
             if state.chart_mode != "all":
                 modes = (state.chart_mode,)
             if state.is_desktop and (snap.effective_system_load_w is None or not state.history):
                 _draw_top_consumers_panel(canvas, 1, cur_y, inner_w, chart_h, state)
+            elif not split and extra_h >= 5 and sys_x - 2 >= 50:
+                # A tall accessory list can sit beside the single history plot.
+                _draw_power_history(canvas, 1, cur_y - extra_h, sys_x - 2, chart_h + extra_h, state, modes)
             elif not split or (flow and state.chart_mode == "battery"):
                 _draw_power_history(canvas, 1, cur_y, inner_w, chart_h, state, modes, battery_flow=flow)
             else:
-                left_cw = (inner_w - gap) // 2 if flow else int((inner_w - gap) * 0.56)
-                # Both history panels must show the same time window, even at odd widths.
-                right_cw = left_cw if flow else inner_w - gap - left_cw
+                if flow:
+                    # Both history panels must show the same time window, even at odd widths.
+                    left_cw = right_cw = (inner_w - gap) // 2
+                elif extra_h:
+                    # Align the right column down to TOP CONSUMERS, which
+                    # needs at least 32 cells for its labels, bars and watts.
+                    right_cw = max(32, width - 1 - sys_x)
+                    left_cw = inner_w - gap - right_cw
+                else:
+                    left_cw = int((inner_w - gap) * 0.56)
+                    right_cw = inner_w - gap - left_cw
                 right_x = width - 1 - right_cw
                 scale_modes = modes + ("battery",) if flow else modes
-                _draw_power_history(canvas, 1, cur_y, left_cw, chart_h, state, modes, scale_modes=scale_modes)
+                # History can start under BATTERY while the accessories continue
+                # down the right column. Paired time plots keep shared axes.
+                offset = 0 if flow else extra_h
+                _draw_power_history(canvas, 1, cur_y - offset, left_cw, chart_h + offset, state, modes,
+                                    scale_modes=scale_modes)
                 if flow:
                     _draw_power_history(canvas, right_x, cur_y, right_cw, chart_h, state, ("battery",),
                                         battery_flow=True, scale_modes=scale_modes)
@@ -431,10 +444,10 @@ def _draw_hero_cards(
     h: int,
     in_h: int,
     batt_h: int,
-    usb_h: int,
+    max_h: int,
     state: DashboardState,
-) -> None:
-    """Unified Power Topology — all adapter/PD and battery/capacity metrics merged directly into the circuit cards."""
+) -> tuple[int, int]:
+    """Return extra rows used by accessories and the start of the SYSTEM column."""
     theme = state.theme
     s = state.strings
     snap = state.snapshot
@@ -469,6 +482,10 @@ def _draw_hero_cards(
     # Give the chip icon and a two-digit reading up to 26 columns.
     # Use the connector space first on narrow screens.
     min_left = _MIN_WITH_CELLS + 4 if b and b.cell_voltages_mv else _MIN_METERS_W + 4
+    has_usb = bool(t and t.usb_outputs)
+    if has_usb:
+        # A portrait and a full USB-C location fit side by side in 32 cells.
+        sys_w = max(sys_w, min(32, w - 78))
     extra_sys = max(0, min(26, w - min_left - 4) - sys_w)
     sys_w += extra_sys
     wire_w = max(4, min(max(8, wire_w - extra_sys), w - sys_w - min_left))
@@ -497,7 +514,7 @@ def _draw_hero_cards(
     fan_rows = min(len(snap.fans), system_space - meter_h)
     top_gap = int(meter_h + fan_rows < system_space)
     sys_h = meter_h + fan_rows + top_gap
-    y_sys = y if stacked else y + (h - sys_h) // 2
+    y_sys = y if stacked or has_usb else y + (h - sys_h) // 2
 
     # =========================================================================
     # Top-Left Unified Card: INPUT · ADAPTER · USB PD
@@ -653,28 +670,6 @@ def _draw_hero_cards(
             _draw_usb_pd_pillars(canvas, pd_x, y_in + 1, pd_w, inner_ih, profiles, theme)
 
     # =========================================================================
-    # Vertical Connector: INPUT ──▼──▶ BATTERY
-    # =========================================================================
-    vx = x_left + battery_w // 2
-    if net_w is not None and net_w > 0.1 and meter_net is not None:
-        canvas.put_char(vx, y_in + in_h - 1, "┬", fg=theme.good, bold=True)
-        bridge_h = y_batt - y_bridge
-        for i in range(bridge_h):
-            pulse = not state.paused and state.anim_frame % (bridge_h + 1) == i
-            canvas.put_char(vx, y_bridge + i, "●" if pulse else "┃", fg=theme.good, bold=True)
-        chg_lbl = f"CHG +{meter_net:.1f}W" if s.lang == "en" else f"充入 +{meter_net:.1f}W"
-        label_x = vx - text_width(chg_lbl) - 1 if stacked else vx + 2
-        canvas.put_text(label_x, y_bridge + bridge_h // 2, chg_lbl, fg=theme.good, bold=True)
-    elif b:
-        for row in range(y_bridge, y_batt):
-            canvas.put_char(vx, row, "┆", fg=theme.muted)
-
-    # =========================================================================
-    # Bottom-Left Unified Card: BATTERY (% + mAh + HP │ ±W + V/A │ cells)
-    # =========================================================================
-    _draw_battery_card(canvas, x_left, y_batt, battery_w, batt_h, state, meter_net)
-
-    # =========================================================================
     # Right Card: SYSTEM LOAD WATTS
     # =========================================================================
     recent = state.history[-_METER_SAMPLES:]
@@ -744,19 +739,40 @@ def _draw_hero_cards(
                                       theme.accent_dim, theme.accent, theme.track)
         canvas.put_right(fan_x, row, fan_w, value, fg=theme.text if fan.rpm else theme.muted, bold=bool(fan.rpm))
 
+    extra_h = 0
     if t and t.usb_outputs:
-        if usb_h:
-            # In the stacked layout the battery occupies the entire width.
-            # Run around its outside edge to keep the source at SYSTEM.
-            source_x = x + w if stacked else x_sys + sys_w // 2
-            source_y = y_sys + sys_h // 2 if stacked else y_sys + sys_h - 1
-            draw_usb_flow(canvas, x, y + h, usb_h, source_x, source_y, t, state, stacked=stacked)
-        elif y_sys + sys_h < y + h and not stacked:
-            # At minimum height keep the power history and show a one-line output.
-            label = t.usb_outputs[0].port.label if len(t.usb_outputs) == 1 else s.usb_out
-            active = any(o.power_mw for o in t.usb_outputs)
-            line = f"{label} {'←' if active else '┄'} {usb_watts(t.usb_power_out_w)}"
-            canvas.put_centered(x_sys, y_sys + sys_h, sys_w, line, fg=theme.warn if active else theme.muted, bold=True)
+        # On very narrow screens the battery spans both columns and
+        # must start below the accessories as well as SYSTEM.
+        available = max_h - sys_h
+        if stacked:
+            # Keep a long list from separating INPUT and BATTERY too far.
+            available = min(available - batt_h, 9)
+        used = draw_usb_flow(canvas, x_sys, y_sys + sys_h - 1, sys_w, available, t, state)
+        extra_h = max(0, sys_h + used + (batt_h if stacked else 0) - h)
+        if stacked:
+            y_batt += extra_h
+
+    # =========================================================================
+    # Vertical Connector: INPUT ──▼──▶ BATTERY
+    # =========================================================================
+    vx = x_left + battery_w // 2
+    if net_w is not None and net_w > 0.1 and meter_net is not None:
+        canvas.put_char(vx, y_in + in_h - 1, "┬", fg=theme.good, bold=True)
+        bridge_h = y_batt - y_bridge
+        for i in range(bridge_h):
+            pulse = not state.paused and state.anim_frame % (bridge_h + 1) == i
+            canvas.put_char(vx, y_bridge + i, "●" if pulse else "┃", fg=theme.good, bold=True)
+        chg_lbl = f"CHG +{meter_net:.1f}W" if s.lang == "en" else f"充入 +{meter_net:.1f}W"
+        label_x = vx - text_width(chg_lbl) - 1 if stacked else vx + 2
+        canvas.put_text(label_x, y_bridge + bridge_h // 2, chg_lbl, fg=theme.good, bold=True)
+    elif b:
+        for row in range(y_bridge, y_batt):
+            canvas.put_char(vx, row, "┆", fg=theme.muted)
+
+    # =========================================================================
+    # Bottom-Left Unified Card: BATTERY (% + mAh + HP │ ±W + V/A │ cells)
+    # =========================================================================
+    _draw_battery_card(canvas, x_left, y_batt, battery_w, batt_h, state, meter_net)
 
     # =========================================================================
     # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
@@ -785,15 +801,26 @@ def _draw_hero_cards(
     )
 
     if state.is_desktop:
-        return
+        return extra_h, x_sys
 
     if stacked:
+        if has_usb:
+            # Route battery power around the USB card.
+            col = x + w
+            color = theme.warn if batt_out else theme.border
+            for row in range(y_sys + sys_h - 1, y_batt + 1):
+                canvas.put_char(col, row, "┃" if batt_out else "┆", fg=color)
+            canvas.put_char(col, y_batt + 1, "╯", fg=color)
+            canvas.put_char(col - 1, y_batt + 1, "├", fg=color)
+            canvas.put_char(col, y_sys + sys_h - 2, "╮", fg=color)
+            canvas.put_char(col - 1, y_sys + sys_h - 2, "◀" if batt_out else "├", fg=color)
+            return extra_h, x_sys
         col = x_sys + sys_w // 2
         for row in range(y_sys + sys_h, y_batt):
             canvas.put_char(col, row, "┃" if batt_out else "┆", fg=theme.warn if batt_out else theme.border)
         if batt_out:
             canvas.put_char(col, y_sys + sys_h - 1, "▲", fg=theme.warn)
-        return
+        return extra_h, x_sys
 
     y_batt_out = y_batt + batt_h // 2
     y_sys_in_bot = y_sys + sys_h - 1 - sys_h // 3
@@ -813,6 +840,7 @@ def _draw_hero_cards(
         label=("BATTERY" if wire_w >= 36 else "PWR") if s.lang == "en" else "供电",
         watts=abs(meter_net) if meter_net is not None else None,
     )
+    return extra_h, x_sys
 
 
 def _draw_charge_level(
