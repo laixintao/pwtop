@@ -197,61 +197,115 @@ def _draw_power_meter(
     canvas.draw_big_value(x, y, w, value, unit="W", fg=color, unit_fg=theme.muted)
 
 
+_SOURCE_WIDTH = 70
+_SYSTEM_WIDTH = 32
+_MIN_SYSTEM_WIDTH = 21  # Compact chip and a two-digit reading with one decimal.
+_MIN_WIRE = 4
+_WIRE_WIDTH = 16  # Room for "BATTERY  34.5W" and a space on each side.
+_CHART_HEIGHT = 15
+_RANKING_WIDTH = 56
+
+
 @dataclass(frozen=True)
 class _Grid:
-    """Shared column edges and row heights for the circuit and the charts."""
+    """Sizes of the two source cards, the load and its optional USB branch."""
 
     left: int
-    right: int
+    wire: int
+    system: int
+    usb_gap: int
+    usb: int
     top: int
     bridge: int
     bottom: int
+    system_h: int
+    usb_h: int
     stacked: bool
 
     @property
-    def height(self) -> int:
+    def width(self) -> int:
+        return self.left + self.wire + self.system + self.usb_gap + self.usb
+
+    @property
+    def source_h(self) -> int:
         return self.top + self.bridge + self.bottom
+
+    @property
+    def load_h(self) -> int:
+        if self.usb_h and not self.usb:
+            return self.system_h + 1 + self.usb_h
+        return max(self.system_h, self.usb_h)
+
+    @property
+    def height(self) -> int:
+        return max(self.source_h, self.load_h)
 
 
 def _dashboard_grid(w: int, body_h: int, state: DashboardState) -> _Grid:
     snap = state.snapshot
     assert snap is not None
-    outputs = snap.telemetry.usb_outputs if snap.telemetry else ()
-    # Keep the same column edges when a USB device connects or disconnects.
-    # Protect the battery's cell readings and give the remaining space to SYSTEM.
-    minimum = (_MIN_WITH_CELLS if snap.battery and snap.battery.cell_voltages_mv else _MIN_METERS_W) + 4
-    base = min(w, 128)
-    wire = 7 + max(0, base - 114) // 2
-    right = max(21, min(max(26, base - 78), 36, base - minimum - 4))
-    wire = max(4, min(wire, base - minimum - right))
-    extra = w - base
-    wire += extra * 3 // 5
-    right += (extra - extra * 3 // 5) // 2
-    left = w - right - wire
-    stacked = not state.is_desktop and left < _MIN_METERS_W + 4
+    count = len(snap.telemetry.usb_outputs) if snap.telemetry else 0
+    # Reserve the battery meters, the two wires and a legible load reading
+    # before moving USB to the right. Otherwise it stays below SYSTEM.
+    cells = snap.battery and snap.battery.cell_voltages_mv
+    minimum = (_MIN_WITH_CELLS if cells else _MIN_METERS_W) + 4
+    stacked = not state.is_desktop and w < _MIN_METERS_W + 4 + _MIN_WIRE + _MIN_SYSTEM_WIDTH
+    usb = usb_gap = 0
+    # The shortest USB wire takes three cells. A single device needs
+    # twenty for the title, wattage and port description.
+    available = w - minimum - _MIN_WIRE - 3
+    if count and available >= _MIN_SYSTEM_WIDTH + 20:
+        preferred = 22 if count == 1 else min(38, 2 + count * 12)
+        usb = max(20, min(preferred, available - (30 if count == 1 else 25)))
+        if count >= 3 and usb < 10 * count + 2:
+            usb = min(usb, 26)  # compact list
+        spare = w - _SOURCE_WIDTH - _SYSTEM_WIDTH - _MIN_WIRE - usb
+        usb_gap = max(3, min(5, spare))
+
     if stacked:
         left = w // 2 + 2
-        right = w - left - wire
+        wire = _MIN_WIRE
+        system = w - left - wire
+    else:
+        # Once both meters fit, extra columns go to the connector, then
+        # to the outer margins. The load split benefits from a wider meter.
+        space = w - usb - usb_gap - _MIN_WIRE
+        target = max(30 if usb else 26, space - _SOURCE_WIDTH)
+        system = max(_MIN_SYSTEM_WIDTH, min(_SYSTEM_WIDTH, target, space - minimum))
+        left = min(_SOURCE_WIDTH, space - system)
+        wire = min(_WIRE_WIDTH, _MIN_WIRE + space - left - system)
 
-    top = 6 if body_h >= 24 else 5
-    bottom = 5 if state.is_desktop or body_h < 18 else 7
-    bridge = 1 if state.is_desktop else max(1, min(3, body_h - 20))
-    if outputs:
-        # Reserve five rows for power history. On narrow terminals BATTERY
-        # spans the screen, so the device list goes above it, under SYSTEM.
-        limit = body_h - 5
-        if stacked:
-            bridge = max(1, min(limit - top - bottom, 2 + len(outputs)))
+    # Leave five rows for history. Input needs three rows of digits and
+    # an optional caption, regardless of the number of fans in SYSTEM.
+    limit = body_h - 5
+    top = 6 if snap.is_external_connected or state.is_desktop else 5
+    bottom = 5 if state.is_desktop or limit < 13 else 7
+    top = min(top, max(5, limit - bottom - 1))
+    charging = snap.battery and (snap.battery.net_power_w or 0) > 0.1
+    bridge = min(3 if charging and body_h >= 24 else 1, max(1, limit - top - bottom))
+    components = snap.components.cpu_w is not None or snap.components.gpu_w is not None
+    system_h = min(limit, 7 + int(components or count > 0) + len(snap.fans))
+    usb_h = 0
+    if stacked:
+        # The battery spans both columns. Short windows use one row per port.
+        if count:
+            bridge = max(1, min(limit - top - bottom, 2 + count))
+        system_h = min(system_h, top + bridge - 1 if not count else top)
+    elif usb:
+        usb_h = 10 if count == 1 else 11
+        if count > 1 and system_h == 10:
+            system_h += 1  # Separate the meter and its breakdown.
+    elif count:
+        # Below the three-column breakpoint the two stacks are independent.
+        if count == 1:
+            usb_h = 7
+        elif limit >= 19:
+            usb_h = 11
         else:
-            # Prefer a labeled load split to a longer animation in a short window.
-            bridge = max(1, min(bridge, limit - bottom - 9))
-            top = max(top, min(11, limit - bridge - bottom))
-            if len(outputs) > 1:
-                if body_h >= 35:
-                    bottom = 11
-                elif body_h >= 31:
-                    bottom = 9
-    return _Grid(left, right, top, bridge, bottom, stacked)
+            usb_h = 5 if count >= 3 and system < 10 * count + 2 else 7
+        usb_h = min(usb_h, max(3, limit - 8))
+        system_h = min(system_h, max(5, limit - usb_h - 1))
+    return _Grid(left, wire, system, usb_gap, usb, top, bridge, bottom, system_h, usb_h, stacked)
 
 
 def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
@@ -264,29 +318,24 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         canvas.put_centered(0, min(height - 1, height // 2 + 1), width, f"{width}x{height} (min 80x24)", fg=theme.warn)
         return canvas
 
-    # Row 0: Minimal top bar
-    _draw_topbar(canvas, width, state)
-
-    body_top = 1
-    body_bottom = height - 1
-    body_h = max(10, body_bottom - body_top)
-
     snap = state.snapshot
+    error_h = int(bool(state.error_message))
+    body_h = height - 2 - error_h
+    grid = _dashboard_grid(width - 2, body_h, state) if snap else None
 
+    # Center the status and shortcut rows with the bounded dashboard.
+    inner_w = grid.width if grid else min(width - 2, _SOURCE_WIDTH + _SYSTEM_WIDTH + _WIRE_WIDTH)
+    body_h = min(body_h, (grid.height if grid else 0) + _CHART_HEIGHT)
+    x = (width - inner_w) // 2
+    y = (height - body_h - error_h - 2) // 2
+    _draw_topbar(canvas, x + 1, y, inner_w - 2, state)
     if state.error_message:
-        canvas.put_text(2, body_top, f"! {state.error_message}", fg=theme.danger, bold=True, max_width=width - 4)
-        body_top += 1
-        body_h = max(8, body_bottom - body_top)
-
-    if snap is None:
-        canvas.put_centered(0, body_top + body_h // 2, width, s.chart_waiting, fg=theme.muted)
+        canvas.put_text(x + 1, y + 1, f"! {state.error_message}", fg=theme.danger, bold=True, max_width=inner_w - 2)
+    body_top = y + 1 + error_h
+    if snap is None or grid is None:
+        canvas.put_centered(x, body_top + body_h // 2, inner_w, s.chart_waiting, fg=theme.muted)
     else:
-        # The circuit and both charts share the same outer edges.
-        inner_w = min(width - 2, 268)
-        x = (width - inner_w) // 2
-        grid = _dashboard_grid(inner_w, body_h, state)
         _draw_hero_cards(canvas, x, body_top, inner_w, grid, state)
-
         chart_h = body_h - grid.height
         cur_y = body_top + grid.height
         if chart_h >= 5:
@@ -296,7 +345,8 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
             if state.chart_mode != "all":
                 modes = (state.chart_mode,)
             if state.is_desktop and (snap.effective_system_load_w is None or not state.history):
-                _draw_top_consumers_panel(canvas, x, cur_y, inner_w, chart_h, state)
+                ranking_w = min(_RANKING_WIDTH, inner_w)
+                _draw_top_consumers_panel(canvas, x + (inner_w - ranking_w) // 2, cur_y, ranking_w, chart_h, state)
             elif not split or (flow and state.chart_mode == "battery"):
                 _draw_power_history(canvas, x, cur_y, inner_w, chart_h, state, modes, battery_flow=flow)
             elif flow:
@@ -307,10 +357,15 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
                 _draw_power_history(canvas, x + inner_w - plot_w, cur_y, plot_w, chart_h, state, ("battery",),
                                     battery_flow=True, scale_modes=scale)
             else:
-                _draw_power_history(canvas, x, cur_y, grid.left, chart_h, state, modes)
-                _draw_top_consumers_panel(canvas, x + inner_w - grid.right, cur_y, grid.right, chart_h, state)
+                # Keep both outer edges aligned. The charts can share the
+                # space underneath the wire and the accessory branch.
+                gap = min(6, grid.wire)
+                consumers_w = min(_RANKING_WIDTH, max(28, inner_w - max(60, grid.left) - gap))
+                chart_w = inner_w - consumers_w - gap
+                _draw_power_history(canvas, x, cur_y, chart_w, chart_h, state, modes)
+                _draw_top_consumers_panel(canvas, x + inner_w - consumers_w, cur_y, consumers_w, chart_h, state)
 
-    _draw_footer(canvas, width, height, state)
+    _draw_footer(canvas, x + 1, body_top + body_h, inner_w - 2, state)
 
     if state.show_help:
         _draw_help_modal(canvas, width, height, state)
@@ -318,30 +373,30 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
     return canvas
 
 
-def _draw_topbar(canvas: Canvas, width: int, state: DashboardState) -> None:
+def _draw_topbar(canvas: Canvas, x: int, y: int, width: int, state: DashboardState) -> None:
     theme = state.theme
     s = state.strings
     snap = state.snapshot
 
-    cx = 2
+    cx = x
     if snap:
         hw = f"{snap.mac_model} · {snap.chip_name}" if snap.chip_name else snap.mac_model
-        cx += canvas.put_text(cx, 0, hw, fg=theme.text, bold=True)
+        cx += canvas.put_text(cx, y, hw, fg=theme.text, bold=True)
     else:
-        cx += canvas.put_text(cx, 0, "pwtop", fg=theme.text, bold=True)
+        cx += canvas.put_text(cx, y, "pwtop", fg=theme.text, bold=True)
 
     if state.is_demo:
         cx += 1
-        cx += canvas.put_text(cx, 0, f"[{s.demo_badge}]", fg=theme.warn, bold=True)
+        cx += canvas.put_text(cx, y, f"[{s.demo_badge}]", fg=theme.warn, bold=True)
 
     dot = "●" if (not state.paused and state.anim_frame % 2 == 0) else "○"
     dot_c = theme.warn if state.paused else theme.good
     ts = snap.sample_time.strftime("%H:%M:%S") if snap else "--:--:--"
     rate = s.paused_badge.lower() if state.paused else f"{state.interval_sec:g}s"
     right_txt = f"{ts}  {rate}  {theme.name}  "
-    rx = max(cx + 2, width - text_width(right_txt) - 4)
-    rx += canvas.put_text(rx, 0, right_txt, fg=theme.muted)
-    canvas.put_text(rx, 0, dot, fg=dot_c, bold=True)
+    rx = max(cx + 2, x + width - text_width(right_txt) - 2)
+    rx += canvas.put_text(rx, y, right_txt, fg=theme.muted)
+    canvas.put_text(rx, y, dot, fg=dot_c, bold=True)
 
 
 def _draw_stepped_pipe(
@@ -395,15 +450,15 @@ def _draw_stepped_pipe(
         canvas.put_char(px, py, "●" if is_pulse else ch, fg=color, bold=True)
 
     # Leave short connections clear of text.
-    if label and x_end - x_start >= 9:
-        seg2_w = x_end - mid_x
-        lbl_y = (y_to - 1) if y_from < y_to else (y_to + 1)
+    width = x_end - x_start + 1
+    if label and width >= 9:
         if watts is not None and watts >= 0.1:
             detail = f"{label}  {watts:.1f}W"
-            if text_width(detail) + 2 <= seg2_w:
+            if text_width(detail) + 2 <= width:
                 label = detail
-        if seg2_w >= text_width(label) + 1:
-            canvas.put_centered(mid_x + 1, lbl_y, seg2_w, label, fg=color, bold=True)
+        # The outside of the elbow leaves the entire wire available to the label.
+        lbl_y = y_from + (1 if y_from > y_to else -1)
+        canvas.put_centered(x_start, lbl_y, width, label, fg=color, bold=True)
 
 
 def _draw_system_split(
@@ -461,12 +516,11 @@ def _draw_components(canvas: Canvas, x: int, y: int, w: int, power: ComponentPow
         cx += canvas.put_text(cx, y, value, fg=color, bold=True)
 
 
-def _meter_columns(x: int, width: int) -> tuple[int, int, int, int]:
+def _meter_columns(width: int) -> tuple[int, int]:
     """Align the input meter, V/A and PD columns with level, net watts and cells."""
-    w = min(73, width)
-    right = min(20, w - 44)
-    left = min(24, (w - right - 3) // 2)
-    return x + (width - w) // 2, w, left, right
+    right = max(12, min(16, width - 42))
+    left = max(21, min(24, (width - right - 2) // 2))
+    return left, right
 
 
 def _draw_cells(
@@ -525,8 +579,8 @@ def _draw_hero_cards(
     batt_out = (net_w or 0.0) < -0.1
     direct_sys = state.is_desktop or (is_conn and in_w > 0.1 and (load_w or 0.0) > 0.1)
 
-    left_w, sys_w, stacked = grid.left, grid.right, grid.stacked
-    wire_w = w - left_w - sys_w
+    left_w, sys_w, stacked = grid.left, grid.system, grid.stacked
+    wire_w = grid.wire
     has_usb = bool(t and t.usb_outputs)
     battery_w = w if stacked else left_w
 
@@ -534,18 +588,18 @@ def _draw_hero_cards(
     x_wire = x_left + left_w
     x_sys = x_wire + wire_w
 
-    y_in = y
+    y_in = y + (h - grid.source_h) // 2
     y_bridge = y_in + in_h
-    y_batt = y + h - batt_h
+    y_batt = y_bridge + grid.bridge
+    input_y = y_in + 1
 
-    # SYSTEM spans both rows when it has no accessory card below it.
-    y_sys = y
-    sys_h = in_h if has_usb else (y_batt - y - 1 if stacked else h)
-    fan_rows = min(len(snap.fans), max(0, sys_h - 6))
+    sys_h = grid.system_h
+    # Align the centers of independent cards, including when there is no USB output.
+    load_h = sys_h if grid.usb else grid.load_h
+    y_sys = y if stacked else y + (h - load_h) // 2
+    fan_rows = min(len(snap.fans), max(0, sys_h - (7 if has_usb else 6)))
     meter_h = sys_h - fan_rows
     show_load_bar = meter_h >= 8
-    top_gap = int(meter_h >= 9 and (has_usb or state.is_desktop))
-    input_y = y_in + 1 + (top_gap if has_usb else 0)
 
     # =========================================================================
     # Top-Left Unified Card: INPUT · ADAPTER · USB PD
@@ -565,12 +619,14 @@ def _draw_hero_cards(
             port = port_label(c.input_port, s)
             name = c.input_port.device or name
             # Prefer a physical port and the adapter limit on narrow screens.
-            if text_width(in_title + " · " + port) + 9 + 18 > left_w:
+            if c.input_port.device and text_width(in_title + " · " + port) + 9 + 18 > left_w:
                 in_title = "INPUT" if s.lang == "en" else "电源输入"
             in_title += " · " + port
         max_right_w = min(left_w // 2, left_w - text_width(in_title) - 9)
         if name:
             suffix = f" · {w_tag}" if w_tag and w_tag not in name else ""
+            if text_width(name + suffix) > max_right_w and w_tag and w_tag in name:
+                name = w_tag
             if text_width(name + suffix) > max_right_w:
                 name = name.replace(" Power Adapter", " Adapter")
                 suffix = f" {w_tag}" if suffix else ""
@@ -585,7 +641,7 @@ def _draw_hero_cards(
         in_right_fg = theme.good if profiles else theme.accent
     else:
         in_title = "INPUT" if s.lang == "en" else "电源输入"
-        in_right = s.unplugged if in_h < 8 else None
+        in_right = s.unplugged
         in_right_fg = theme.muted
 
     canvas.draw_box(
@@ -603,25 +659,27 @@ def _draw_hero_cards(
 
     inner_ix = x_left + 2
     inner_iw = max(10, left_w - 4)
-    inner_ih = in_h - 2 * (input_y - y_in)
+    inner_ih = in_h - 2
 
     if state.is_desktop:
         _draw_desktop_input(canvas, inner_ix, input_y, inner_iw, inner_ih, state)
     elif not is_conn or not c:
         _draw_power_meter(canvas, inner_ix, input_y, inner_iw, 0.0, theme.muted, theme)
-        if in_h >= 8:
-            canvas.put_centered(inner_ix, input_y + 4, inner_iw, s.unplugged, fg=theme.muted)
     else:
         has_va = bool(
             (t and (t.system_voltage_in_v is not None or t.system_current_in_a is not None))
             or c.negotiated_voltage_v is not None
             or c.negotiated_current_a is not None
         )
-        show_pd = bool(profiles) and inner_iw >= 62 and inner_ih >= 4
+        show_pd = bool(profiles) and inner_iw >= (57 if len(profiles) >= 5 else 49) and inner_ih >= 4
         show_va = has_va and inner_iw >= 40
 
         if show_pd and show_va:
-            inner_ix, inner_iw, watt_w, pd_w = _meter_columns(inner_ix, inner_iw)
+            # Recover the outer padding before dropping the plug or decimals.
+            if inner_iw < 51:
+                inner_ix -= 1
+                inner_iw += 2
+            watt_w, pd_w = _meter_columns(inner_iw)
             div1_x = inner_ix + watt_w + 1
             va_x = div1_x + 2
             div2_x = inner_ix + inner_iw - pd_w - 2
@@ -704,7 +762,7 @@ def _draw_hero_cards(
     recent = state.history[-_METER_SAMPLES:]
     avg_load = sum(pt.system_load_w for pt in recent) / len(recent) if recent else None
     peak_load = max((pt.system_load_w for pt in recent), default=0.0)
-    sys_title = ("SYSTEM LOAD" if sys_w >= 30 else "SYSTEM") if s.lang == "en" else "整机负载"
+    sys_title = ("SYSTEM LOAD" if sys_w >= 28 else "SYSTEM") if s.lang == "en" else "整机负载"
     sys_right = f"{s.chart_avg} {avg_load:.0f}W" if avg_load is not None else None
     if state.is_desktop and t:
         sys_right = t.load_sensor
@@ -723,8 +781,8 @@ def _draw_hero_cards(
         rounded=True,
     )
     load_fg = theme.muted if load_w is None else theme.load
-    meter_w = sys_w - 3 if sys_w == 21 else sys_w - 4
-    _draw_power_meter(canvas, x_sys + 2, y_sys + 1 + top_gap, meter_w, meter_load, load_fg, theme, system=True)
+    meter_w = sys_w - 3 if sys_w == _MIN_SYSTEM_WIDTH else sys_w - 4
+    _draw_power_meter(canvas, x_sys + 2, y_sys + 1, meter_w, meter_load, load_fg, theme, system=True)
 
     if state.is_desktop and load_w is None:
         sys_frac = 0.0
@@ -743,16 +801,14 @@ def _draw_hero_cards(
         sys_sub = snap.mac_model
 
     sub_y = y_sys + sys_h - fan_rows - 2
-    if not has_usb:
-        sub_y -= max(0, (meter_h - 9) // 2)
     if has_usb and t and meter_h >= 7:
         _draw_system_split(canvas, x_sys + 2, sub_y - (2 if show_load_bar else 1), sys_w - 4,
                            load_w, t.usb_power_out_w, theme, bar=show_load_bar)
-    elif show_load_bar:
-        bar_y = y_sys + 6 if meter_h >= 9 else sub_y - 1
+    elif meter_h >= 7:
+        bar_y = y_sys + 4
         canvas.draw_hbar_gradient(x_sys + 2, bar_y, sys_w - 4, sys_frac, start_fg=theme.load_dim,
                                   end_fg=theme.load, track_fg=theme.track)
-        if sub_y > bar_y + 1 and (snap.components.cpu_w is not None or snap.components.gpu_w is not None):
+        if sub_y > bar_y + 1:
             canvas.put_centered(x_sys + 2, bar_y + 1, sys_w - 4, sys_sub, fg=theme.muted)
     if meter_h >= 6:
         if not snap.is_waiting_smc and (snap.components.cpu_w is not None or snap.components.gpu_w is not None):
@@ -760,7 +816,7 @@ def _draw_hero_cards(
         else:
             canvas.put_centered(x_sys + 2, sub_y, sys_w - 4, sys_sub, fg=theme.muted)
 
-    # Grow within the existing top tier. RPM uses its own scale per fan.
+    # RPM uses its own scale per fan.
     fan_x, fan_w = x_sys + 2, sys_w - 4
     for i, fan in enumerate(snap.fans[:fan_rows], 1):
         row = sub_y + i
@@ -779,7 +835,13 @@ def _draw_hero_cards(
         canvas.put_right(fan_x, row, fan_w, value, fg=theme.text if fan.rpm else theme.muted, bold=bool(fan.rpm))
 
     if t and t.usb_outputs:
-        draw_usb_flow(canvas, x_sys, y_sys + sys_h - 1, sys_w, grid.bridge, 0 if stacked else batt_h, t, state)
+        if grid.usb:
+            draw_usb_flow(canvas, x_sys + sys_w + grid.usb_gap, y + (h - grid.usb_h) // 2,
+                          grid.usb, grid.usb_h, t, state, gap=grid.usb_gap, horizontal=True)
+        else:
+            gap = grid.bridge if stacked else 1
+            draw_usb_flow(canvas, x_sys, y_sys + sys_h + gap, sys_w, grid.usb_h, t, state,
+                          gap=gap, horizontal=False)
 
     # =========================================================================
     # Vertical Connector: INPUT ──▼──▶ BATTERY
@@ -804,7 +866,7 @@ def _draw_hero_cards(
     # Animated S-Pipes: INPUT -> SYSTEM (cyan) & BATTERY -> SYSTEM (amber)
     # =========================================================================
     y_in_out = input_y + 1
-    y_sys_in_top = y_in_out if stacked else y_sys + 2 + top_gap
+    y_sys_in_top = y_sys + 2
     # Direct supply excludes power sent to the battery.
     direct_w = None
     if t and t.system_power_in_w and t.system_load_w and meter_load is not None:
@@ -820,7 +882,7 @@ def _draw_hero_cards(
             color=theme.accent,
             frame=state.anim_frame,
             paused=state.paused,
-            label=("DIRECT" if wire_w >= 36 else "IN") if s.lang == "en" else "直供",
+            label=("DIRECT" if wire_w >= _WIRE_WIDTH else "IN") if s.lang == "en" else "直供",
             watts=direct_w,
         )
 
@@ -846,7 +908,7 @@ def _draw_hero_cards(
         return
 
     y_batt_out = y_batt + (batt_h - min(5, batt_h - 2)) // 2 + 1
-    y_sys_in_bot = y_sys_in_top + (2 if direct_sys else 0)
+    y_sys_in_bot = y_sys + sys_h - 3 if direct_sys else y_sys_in_top
     canvas.put_char(x_left + left_w - 1, y_batt_out, "├", fg=theme.warn, bold=True)
     _draw_stepped_pipe(
         canvas,
@@ -857,7 +919,7 @@ def _draw_hero_cards(
         color=theme.warn,
         frame=state.anim_frame,
         paused=state.paused,
-        label=("BATTERY" if wire_w >= 36 else "PWR") if s.lang == "en" else "供电",
+        label=("BATTERY" if wire_w >= _WIRE_WIDTH else "PWR") if s.lang == "en" else "供电",
         watts=abs(meter_net) if meter_net is not None else None,
     )
 
@@ -1017,10 +1079,10 @@ def _draw_battery_card(
 
     # Center the meters and optional cell readings together on wide screens.
     cell_w = 0
-    aligned = show_cells and inner_bw >= 62
+    aligned = show_cells and inner_bw >= 60
     if show_cells:
         if aligned:
-            inner_bx, inner_bw, level_w, cell_w = _meter_columns(inner_bx, inner_bw)
+            level_w, cell_w = _meter_columns(inner_bw)
         else:
             cell_w = min(11, inner_bw - _MIN_METERS_W - 3)
         inner_bw -= cell_w + 3
@@ -1057,31 +1119,19 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
         right_lbl = s.energy_impact
     title = "TOP CONSUMERS" if s.lang == "en" else "耗电排行"
 
-    canvas.draw_box(
-        x,
-        y,
-        w,
-        h,
-        border_fg=theme.border,
-        title=title,
-        title_fg=theme.muted,
-        right_label=right_lbl,
-        right_fg=theme.load,
-        rounded=True,
-    )
-
-    inner_x = x + 2
-    inner_w = max(10, w - 4)
-    max_rows = max(1, h - 2)
-
-    # Combine process energy consumers + measured USB-C PowerOut hardware consumers
-    items: list[PowerConsumer] = list(state.consumers)
+    items = list(state.consumers)
     if snap and snap.telemetry:
         for output in snap.telemetry.usb_outputs:
             if output.power_mw is not None and output.power_mw > 0:
                 label = output.port.label + (" Out" if s.lang == "en" else " 输出")
                 items.append(PowerConsumer(name=label, energy_impact=0.0, kind="hardware", exact_watts=output.power_w))
 
+    h = min(h, max(5, len(items) + 3))
+    canvas.draw_box(x, y, w, h, border_fg=theme.border, title=title, title_fg=theme.muted,
+                    right_label=right_lbl, right_fg=theme.load)
+    inner_x = x + 2
+    inner_w = max(10, w - 4)
+    max_rows = h - 2
     if not items:
         canvas.put_centered(
             inner_x,
@@ -1393,7 +1443,7 @@ def _draw_usb_pd_pillars(
     bar_w = max(2, min(4, slot_w - 2))
 
     cur_x = x + extra // 2
-    for prof in shown:
+    for idx, prof in enumerate(shown):
         bx = cur_x + (slot_w - bar_w) // 2
         watts = prof.max_watts or 0.0
         frac = watts / max_w
@@ -1414,7 +1464,9 @@ def _draw_usb_pd_pillars(
             track_fg=theme.track,
         )
 
-        v_lbl = f"{_fmt_clean(prof.max_voltage_v)}V" if prof.max_voltage_v is not None else "—"
+        # Tight profiles share a trailing unit so 15V and 20V stay separate.
+        unit = "V" if slot_w >= 4 or idx == n - 1 else ""
+        v_lbl = _fmt_clean(prof.max_voltage_v) + unit if prof.max_voltage_v is not None else "—"
         if prof.is_active:
             pad_lbl = f" {v_lbl} " if slot_w >= len(v_lbl) + 2 else v_lbl
             canvas.put_centered(cur_x, y + h - 1, slot_w, pad_lbl, fg=theme.good, bold=True, reverse=True)
@@ -1439,9 +1491,10 @@ def _draw_labeled_gauge(
     lbl_w = max(2, text_width(label))
     val_w = text_width(value_text)
     bar_x = x + lbl_w + 1
-    bar_w = max(1, w - lbl_w - val_w - 2)
+    bar_w = w - lbl_w - val_w - 2
     canvas.put_text(x, y, label, fg=theme.muted, bold=True)
-    canvas.draw_hbar_gradient(bar_x, y, bar_w, fraction, start_fg=start_fg, end_fg=end_fg, track_fg=theme.track)
+    if bar_w > 0:
+        canvas.draw_hbar_gradient(bar_x, y, bar_w, fraction, start_fg=start_fg, end_fg=end_fg, track_fg=theme.track)
     canvas.put_right(x, y, w, value_text, fg=theme.text, bold=True)
 
 
@@ -1486,13 +1539,12 @@ def _draw_desktop_input(canvas: Canvas, x: int, y: int, w: int, h: int, state: D
                                 f"{value:5.1f}W", theme.accent_dim, theme.accent, theme)
 
 
-def _draw_footer(canvas: Canvas, width: int, height: int, state: DashboardState) -> None:
+def _draw_footer(canvas: Canvas, x: int, bar_y: int, width: int, state: DashboardState) -> None:
     theme = state.theme
     s = state.strings
-    bar_y = height - 1
 
     if state.toast_message:
-        canvas.put_text(2, bar_y, state.toast_message, fg=theme.good, bold=True, max_width=width - 4)
+        canvas.put_text(x, bar_y, state.toast_message, fg=theme.good, bold=True, max_width=width)
         return
 
     keys = [
@@ -1515,11 +1567,11 @@ def _draw_footer(canvas: Canvas, width: int, height: int, state: DashboardState)
     if state.is_demo:
         keys.insert(-3, ("d", "demo" if s.lang == "en" else "演示"))
 
-    cx = 2
+    cx = x
     help_width = text_width(keys[-1][1]) + 4
     for k, desc in keys:
         item_w = text_width(k) + text_width(desc) + 3
-        if k != "?" and cx + item_w > width - help_width:
+        if k != "?" and cx + item_w > x + width - help_width:
             continue
         cx += canvas.put_text(cx, bar_y, k, fg=theme.muted, bold=True)
         cx += canvas.put_text(cx, bar_y, f" {desc}  ", fg=theme.border)

@@ -17,7 +17,7 @@ Zero-dependency TrueColor macOS power, battery & USB PD charger TUI monitor powe
   - **System power** shows CPU and GPU watts below the whole-Mac reading when the counters are available. The component values are averages over the sampling interval.
   - **USB-C ports** show where power enters the Mac and how much power each port supplies to attached devices. Supported Macs also report the physical port location and device name.
   - **Battery** shows charge, remaining and full capacity in mAh, health, cycle count, net power, voltage and current. Supported batteries also show pack temperature, individual series cell voltages and the difference between the highest and lowest cell voltages (`ΔV`).
-  - **Animated power flow** shows charging in green, direct supply in cyan and battery discharge in amber. Wide terminals give the paths more room and show watts beside the active lines when readings are available. Inactive input and battery paths are hidden.
+  - **Animated power flow** shows charging in green, direct supply in cyan and battery discharge in amber. Longer paths show watts when available. On wide screens the dashboard stays centered, with limits on panel sizes and connector lengths.
 - **Power history (`POWER BALANCE`)** plots input, system load and net battery power on the same watt scale. The highlighted `0W` line separates charging above it from discharging below it. Use `←` and `→` to replay samples and `+` and `-` to zoom.
 - **Live Top Power Consumers (`TOP CONSUMERS`)**: Graphical horizontal bar chart aggregating `WindowServer`, Chrome/Zoom/VS Code helpers, and USB-C PowerOut (press `v` to toggle with `BATTERY FLOW`).
 - **Native Transparency & Bilingual UI**: Transparent terminal background across 4 themes (`vivid`, `light`, `mono`, `ansi`), English default with live `EN / 中文` toggle (`l`), one-key plain-text report copy (`c` via `pbcopy`), and zero third-party runtime dependencies.
@@ -109,9 +109,10 @@ relative energy impact from macOS `top`. No watts are inferred from process scor
 ### USB-C input and output
 
 On supported MacBooks, INPUT identifies the selected USB-C or MagSafe
-port. USB OUT sits directly below SYSTEM and shows how much power each
-accessory receives, even while the Mac itself is charging. The amber
-arrow points down when a port reports positive power. Press Space to
+port. SYSTEM LOAD sits midway between INPUT and BATTERY. When the Mac
+powers an accessory, USB OUT appears to the right of SYSTEM LOAD. On
+narrow screens it moves below the meter. An amber arrow points toward
+the accessories when a port reports positive power. Press Space to
 freeze the readings and animation.
 
 SYSTEM LOAD includes the power supplied over USB. The purple part of the
@@ -121,7 +122,7 @@ iPhone leaves about 17.1 W for the Mac. If a reading is missing or the
 USB reading exceeds the load, pwtop hides the split until the readings
 are consistent.
 
-Try `pwtop --demo usb --once --size 116x40` to see the iPhone, AirPods Pro
+Try `pwtop --demo usb --once --size 144x34` to see the iPhone, AirPods Pro
 charging case and portable SSD together. The icons use the device names
 reported by macOS. Unknown devices get a generic USB plug. Short terminals
 use smaller icons or one line per port. In tight spaces, `C3` means `USB-C 3`.

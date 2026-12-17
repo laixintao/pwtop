@@ -437,7 +437,7 @@ class TestCanvasAndDashboard(unittest.TestCase):
         full = ("╺┳┻┻┻┳╸", "╺┫▐█▌┣╸", "╺┻┳┳┳┻╸")
         for scenario, width, pins, chip in (
             (DemoScenario.FAST_CHARGING, 80, "▖ ▗", small),
-            (DemoScenario.MAC_MINI, 80, "▗ ▖", compact),
+            (DemoScenario.MAC_MINI, 80, "▖ ▗", compact),
             (DemoScenario.ON_BATTERY, 95, "▖ ▗", compact),
             (DemoScenario.FAST_CHARGING, 154, "▖ ▗", full),
         ):
@@ -446,23 +446,23 @@ class TestCanvasAndDashboard(unittest.TestCase):
                 with self.subTest(scenario=scenario, width=width, theme=theme.name):
                     canvas = render_dashboard(width, 24, DashboardState(snap, [], theme, Strings("en")))
                     rows = canvas.render_ansi(truecolor=False, full_screen=False).splitlines()
-                    plug = rows[2].index(pins)
+                    source = next(i for i, row in enumerate(rows) if " INPUT " in row)
+                    plug = rows[source + 1].index(pins)
                     expected = theme.muted if scenario == DemoScenario.ON_BATTERY else theme.text
-                    self.assertEqual(canvas.grid[2][plug].fg, expected)
+                    self.assertEqual(canvas.grid[source + 1][plug].fg, expected)
                     system = next(i for i, row in enumerate(rows) if " SYSTEM " in row)
-                    left = rows[system].rindex("╭") + 1
-                    right = rows[system].rindex("╮")
-                    # A short window puts both large meters on the same
-                    # baseline to make room for the USB share and fan readings.
-                    first = system + (2 if scenario == DemoScenario.MAC_MINI else 1)
+                    title = rows[system].index(" SYSTEM ")
+                    left = rows[system].rindex("╭", 0, title) + 1
+                    right = rows[system].index("╮", title)
+                    first = system + 1
                     icon = rows[first + 1].index(chip[1])
                     end = icon + len(chip[1])
                     for row, line in enumerate(chip, first):
                         self.assertEqual(rows[row][icon:end + 1], line + " ")
-                    self.assertIn("W", rows[4].split("│")[1])
+                    self.assertIn("W", rows[source + 3].split("│")[1])
                     self.assertIn("W", rows[first + 2][end:right])
                     if scenario == DemoScenario.MAC_MINI:
-                        self.assertRegex(rows[system + 6][left:right], "[█░]")
+                        self.assertRegex(rows[system + 4][left:right], "[█░]")
                     else:
                         self.assertIn("USB ", rows[first + 3][left:right])
 
@@ -473,9 +473,10 @@ class TestCanvasAndDashboard(unittest.TestCase):
         for width, show_plug in ((80, False), (154, True)):
             with self.subTest(width=width):
                 rows = render_dashboard(width, 34, state).render_ansi(truecolor=False, full_screen=False).splitlines()
-                self.assertEqual("▗ ▖" in rows[3], show_plug)
-                self.assertNotIn("▖ ▗", rows[3])
-                self.assertRegex(rows[5].split("│")[1], r"·   ╵ ?W *$")
+                source = next(i for i, row in enumerate(rows) if " INPUT " in row)
+                self.assertEqual("▗ ▖" in rows[source + 1], show_plug)
+                self.assertNotIn("▖ ▗", rows[source + 1])
+                self.assertRegex(rows[source + 3].split("│")[1], r"·   ╵ ?W *$")
 
     def test_battery_readings_stay_with_their_meters(self) -> None:
         for scenario in (DemoScenario.ON_BATTERY, DemoScenario.FAST_CHARGING, DemoScenario.FULLY_CHARGED):
@@ -589,22 +590,31 @@ class TestCanvasAndDashboard(unittest.TestCase):
                                 f"Width mismatch at row {row_idx} for {width}x{height} {lang} {scenario}",
                             )
 
-    def test_wide_layout_gives_most_extra_columns_to_power_flow(self) -> None:
-        snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FULLY_CHARGED)
-        state = DashboardState(snap, [], THEMES[0], Strings("en"))
-        gaps = []
-        for width in (130, 180, 254, 320):
-            frame = render_dashboard(width, 34, state).render_ansi(truecolor=False, full_screen=False)
-            rows = frame.splitlines()
-            system = next(row for row in rows if " SYSTEM " in row)
-            gaps.append(system.rindex("╭") - rows[1].index("╮") - 1)
-            self.assertEqual(rows[1].index("╭"), width - len(system.rstrip()))
-            self.assertNotIn("▼", frame)
-            self.assertEqual(frame.count("▶"), 1)
-            if width >= 180:
-                self.assertIn("DIRECT  22.4W", frame)
-        self.assertGreater(gaps[1] - gaps[0], (180 - 130) // 2)
-        self.assertGreater(gaps[2] - gaps[1], (254 - 180) // 2)
+    def test_wide_and_tall_terminals_only_add_outer_margins(self) -> None:
+        for scenario in (DemoScenario.FULLY_CHARGED, DemoScenario.FAST_CHARGING, DemoScenario.USB):
+            snap = DemoTelemetryProvider.make_snapshot(scenario)
+            state = DashboardState(snap, DemoTelemetryProvider.make_demo_history(scenario),
+                                   THEMES[0], Strings("en"), DemoTelemetryProvider.make_demo_consumers())
+            for mode in ("top", "battery_wave"):
+                state.right_panel_mode = mode
+                reference = None
+                for width, height in ((170, 40), (268, 90), (320, 100)):
+                    with self.subTest(size=(width, height), scenario=scenario, mode=mode):
+                        canvas = render_dashboard(width, height, state)
+                        rows = canvas.render_ansi(truecolor=False, full_screen=False).splitlines()
+                        top = next(i for i, row in enumerate(rows) if row.strip())
+                        bottom = max(i for i, row in enumerate(rows) if row.strip())
+                        left = min(len(row) - len(row.lstrip()) for row in rows if row.strip())
+                        right = max(len(row.rstrip()) for row in rows)
+                        self.assertLessEqual(abs(left - (width - right)), 1)
+                        self.assertLessEqual(abs(top - (height - 1 - bottom)), 1)
+                        content = [row[left:right] for row in rows[top:bottom + 1]]
+                        if reference is None:
+                            reference = content
+                        self.assertEqual(content, reference)
+                        if scenario == DemoScenario.FULLY_CHARGED:
+                            self.assertIn("DIRECT  22.4W", "\n".join(rows))
+                            self.assertEqual(sum(row.count("▶") for row in rows), 1)
 
     def test_charging_path_retains_arrow_and_chart_across_heights(self) -> None:
         snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
@@ -624,8 +634,8 @@ class TestCanvasAndDashboard(unittest.TestCase):
 
     def test_adapter_efficiency_label_fits_both_languages(self) -> None:
         snap = DemoTelemetryProvider.make_snapshot(DemoScenario.FAST_CHARGING)
-        for width, lang, label in ((154, "en", "Adapter efficiency ≈90%"), (112, "en", "AC→DC ≈90%"),
-                                   (112, "zh", "适配器效率 ≈90%")):
+        for width, lang, label in ((154, "en", "AC→DC ≈90%"), (112, "en", "AC→DC ≈90%"),
+                                   (154, "zh", "适配器效率 ≈90%"), (112, "zh", "AC→DC ≈90%")):
             state = DashboardState(snap, [], THEMES[0], Strings(lang))
             frame = render_dashboard(width, 34, state).render_ansi(truecolor=False, full_screen=False)
             self.assertIn(label, frame)
@@ -650,7 +660,7 @@ class TestCanvasAndDashboard(unittest.TestCase):
                 sample = TelemetrySample.from_snapshot(snap)
                 state = DashboardState(snap, [sample], THEMES[0], Strings("en"))
                 frame = render_dashboard(154, 34, state).render_ansi(truecolor=False, full_screen=False)
-                self.assertIn(f"IN  {system_text}W", frame)
+                self.assertIn(f"DIRECT  {system_text}W", frame)
                 self.assertIn(f"CHG +{charge_text}W", frame)
                 self.assertIn(f"Input {supply / 1000:.1f}W → Load {system_text}W", frame)
                 self.assertIn(f"Battery +{charge_text}W", frame)

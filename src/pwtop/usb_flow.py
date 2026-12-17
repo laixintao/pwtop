@@ -102,7 +102,7 @@ def _draw_device(
 def _draw_device_columns(
     canvas: Canvas, x: int, y: int, w: int, h: int, outputs: tuple[USBOutput, ...], state: DashboardState,
 ) -> None:
-    """Compare devices side by side with identical baselines for each field."""
+    """Place portraits over their captions. A lone device has watts in the title."""
     s, theme = state.strings, state.theme
     count = len(outputs)
     width = (w - 2) // count
@@ -111,39 +111,46 @@ def _draw_device_columns(
         left = x + i * width
         port = output.port
         active = (output.power_mw or 0) > 0
-        art = device_art(port.device, compact=h < 9)
+        art = device_art(port.device, compact=h < (8 if count == 1 else 9))
         draw_device_art(canvas, left + (width - len(art[0])) // 2, y, art, active, theme)
         row = y + len(art)
-        canvas.put_centered(left, row, width, _device_name(port, s, width), fg=theme.text, bold=True)
-        watts = usb_watts(output.power_w)
-        if h == 5:
-            label = f"C{port.number}" if port.number else "USB"
-            watts = f"{label} {watts}"
-        canvas.put_centered(left, row + 1, width, watts, fg=theme.warn if active else theme.muted, bold=True)
+        # Leave a gap between neighbouring names, even at a full slot width.
+        name = _device_name(port, s, width - 1)
+        canvas.put_centered(left, row, width, name, fg=theme.text, bold=True)
+        if count > 1:
+            watts = usb_watts(output.power_w)
+            if h == 5:
+                label = f"C{port.number}" if port.number else "USB"
+                watts = f"{label} {watts}"
+            row += 1
+            canvas.put_centered(left, row, width, watts, fg=theme.warn if active else theme.muted, bold=True)
         if h >= 7:
             label, details = _port_lines(output, s, width)
-            canvas.put_centered(left, row + 2, width, label, fg=theme.text)
-            canvas.put_centered(left, row + 3, width, details, fg=theme.muted)
+            canvas.put_centered(left, row + 1, width, label, fg=theme.text)
+            canvas.put_centered(left, row + 2, width, details, fg=theme.muted)
 
 
 def draw_usb_flow(
-    canvas: Canvas, x: int, y: int, w: int, gap: int, h: int, telemetry: PowerTelemetry, state: DashboardState,
+    canvas: Canvas, x: int, top: int, w: int, h: int, telemetry: PowerTelemetry, state: DashboardState,
+    *, gap: int, horizontal: bool,
 ) -> None:
-    """Connect SYSTEM to a USB card sharing the battery's top and bottom edges."""
+    """Draw the USB output card and connect its left or top edge to SYSTEM."""
     outputs = telemetry.usb_outputs
     theme, s = state.theme, state.strings
     count = len(outputs)
     active = any(o.power_mw for o in outputs)
     color = theme.warn if active else theme.muted
-    cx = x + w // 2
     boxed = h > 0
     if not boxed:
-        # In the stacked layout the available space ends at the battery.
-        h, gap = min(count, gap), max(0, gap - count)
+        # A full-width battery leaves only the rows above it for the device list.
+        h = min(count, gap)
+        top -= h
+        gap -= h
         if not h:
             return
-    top = y + gap + 1
-    arrow_y = top - 1
+
+    cx = x + w // 2
+    arrow_on_border = False
     if boxed:
         total = usb_watts(telemetry.usb_power_out_w)
         title = s.usb_out
@@ -152,19 +159,28 @@ def draw_usb_flow(
         title_end = x + padding + canvas.put_text(x + padding, top, f" {title} ", fg=color, bold=True)
         meter_x = x + w - padding - len(total) - 2
         canvas.put_text(meter_x, top, f" {total} ", fg=color, bold=True)
-        if title_end <= cx < meter_x:
-            arrow_y = top
+        arrow_on_border = title_end <= cx < meter_x
+
+    if gap:
+        if horizontal:
+            sx, sy, dx, dy = x - gap - 1, top + h // 2, 1, 0
+            joint, line, arrow, idle = "├", "━", "▶", "┄"
+        else:
+            sx, sy, dx, dy = cx, top - gap - 1, 0, 1
+            joint, line, arrow, idle = "┬", "┃", "▼", "┆"
+            gap += int(arrow_on_border)
+        canvas.put_char(sx, sy, joint, fg=color, bold=True)
+        for i in range(1, gap):
+            pulse = not state.paused and state.anim_frame % gap == i - 1
+            ch = "●" if pulse else line
+            canvas.put_char(sx + i * dx, sy + i * dy, ch if active else idle, fg=color, bold=True)
+        canvas.put_char(sx + gap * dx, sy + gap * dy, arrow if active else idle, fg=color, bold=True)
+
+    if boxed:
         top += 1
         h -= 2
 
-    canvas.put_char(cx, y, "┬", fg=color, bold=True)
-    for i in range(arrow_y - y - 1):
-        pulse = not state.paused and state.anim_frame % (arrow_y - y) == i
-        ch = "●" if pulse else "┃"
-        canvas.put_char(cx, y + i + 1, ch if active else "┆", fg=color, bold=True)
-    canvas.put_char(cx, arrow_y, "▼" if active else "┆", fg=color, bold=True)
-
-    if boxed and count > 1 and h >= 5 and w >= 10 * count + 2:
+    if (horizontal and count == 1) or (count > 1 and h >= 5 and w >= 10 * count + 2):
         _draw_device_columns(canvas, x, top, w, h, outputs, state)
         return
 
