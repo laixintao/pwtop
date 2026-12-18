@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 from pwtop.app import PwtopApp
 from pwtop.canvas import text_width
+from pwtop.components import ComponentPower
 from pwtop.i18n import Strings
+from pwtop.smc import read_power_sensors
 from pwtop.telemetry import (
     DemoScenario,
     DemoTelemetryProvider,
@@ -48,6 +50,86 @@ def _render_and_assert_widths(tc: unittest.TestCase, snap, history=None, sizes=(
                 for row_idx, line in enumerate(lines):
                     clean = line.replace("\033[0m", "")
                     tc.assertEqual(text_width(clean), w, f"Row {row_idx} drift on {w}x{h} {lang} {snap.mac_model}")
+
+
+class TestMacBookDirectPower(unittest.TestCase):
+    """Replay synthetic AppleSmartBattery plists on runners without a battery."""
+
+    def sample(self, fields, sensors, connected=True):
+        battery = {
+            "BatteryInstalled": True, "ExternalConnected": connected,
+            "AdapterDetails": {"Watts": 90, "AdapterVoltage": 20000, "Current": 4500},
+        }
+        if fields is not None:
+            battery["PowerTelemetryData"] = fields
+        response = subprocess.CompletedProcess([], 0, stdout=plistlib.dumps([battery]))
+        with patch.object(SystemTelemetryProvider, "_read_sysctl", side_effect=["Mac16,7", "Apple M4 Pro"]), patch(
+            "pwtop.telemetry.subprocess.run", return_value=response
+        ), patch("pwtop.telemetry.read_ports", return_value=()), patch(
+            "pwtop.telemetry.read_fans", return_value=()
+        ), patch("pwtop.telemetry.read_battery_sensors", return_value=(None, ())), patch(
+            "pwtop.telemetry.ComponentSampler"
+        ) as sampler, patch("pwtop.telemetry.read_power_sensors", return_value=sensors) as read:
+            sampler.return_value.read.return_value = ComponentPower()
+            snap = SystemTelemetryProvider().read_snapshot()
+        state = DashboardState(snap, [], THEMES[0], Strings("en"))
+        frame = render_dashboard(154, 34, state).render_ansi(truecolor=False, full_screen=False)
+        return snap, frame, read
+
+    def test_missing_power_dictionary_uses_independent_smc_readings(self):
+        snap, frame, _ = self.sample(None, {"PDTR": 21.25, "PSTR": 14.7})
+        self.assertIn("DIRECT  14.7W", frame)
+        self.assertIn("▶", frame)
+        self.assertIn("DC input power (PDTR): 21.250 W", render_plain_text_report(snap))
+        self.assertIn("System load power (PSTR): 14.700 W", render_plain_text_report(snap))
+        self.assertIsNone(snap.battery.net_power_w)
+
+    @unittest.skipUnless(sys.platform == "darwin", "AppleSMC is only available on macOS")
+    def test_live_smc_with_simulated_macbook_on_ac(self):
+        # Replay the same live sample so sensor changes cannot race the assertions.
+        sensors = read_power_sensors()
+        snap, frame, _ = self.sample(None, sensors)
+        supply = sensors.get("PDTR", sensors.get("PD0R"))
+        load = sensors.get("PSTR")
+        for actual, measured in ((snap.effective_input_w, supply), (snap.effective_system_load_w, load)):
+            if measured is None:
+                self.assertIsNone(actual)
+            else:
+                self.assertAlmostEqual(actual, measured, delta=0.00051)
+        flowing = (snap.effective_input_w or 0) > 0.1 and (snap.effective_system_load_w or 0) > 0.1
+        self.assertEqual("▶" in frame, flowing)
+
+    def test_single_input_rail_keeps_battery_load_estimate(self):
+        snap, frame, _ = self.sample({"BatteryPower": 5000}, {"PD0R": 20.0})
+        self.assertIn("DIRECT", frame)
+        self.assertIn("DC input power (PD0R): 20.000 W", render_plain_text_report(snap))
+        self.assertIn("estimated from input and battery): 15.000 W", render_plain_text_report(snap))
+
+    def test_partial_telemetry_preserves_each_available_wattmeter(self):
+        for fields in ({"SystemLoad": 14700}, {"SystemPowerIn": 21100}):
+            with self.subTest(fields=fields):
+                snap, frame, _ = self.sample(fields, {"PDTR": 20.5, "PSTR": 12.5})
+                self.assertEqual(snap.effective_input_w, 21.1 if "SystemPowerIn" in fields else 20.5)
+                self.assertEqual(snap.effective_system_load_w, 14.7 if "SystemLoad" in fields else 12.5)
+                self.assertIn("DIRECT", frame)
+
+    def test_absent_sensors_never_turn_adapter_limits_or_load_into_input(self):
+        for sensors in ({}, {"PSTR": 14.7}):
+            snap, frame, _ = self.sample(None, sensors)
+            self.assertIsNone(snap.effective_input_w)
+            self.assertNotIn("DIRECT", frame)
+            self.assertNotIn("▶", frame)
+
+    def test_no_smc_override_on_battery_or_with_complete_readings(self):
+        for connected, fields, direct in (
+            (False, {"BatteryPower": -14700}, False),
+            (True, {"SystemPowerIn": 0, "SystemLoad": 14700}, False),
+            (True, {"SystemPowerIn": 14700, "SystemLoad": 14700}, True),
+        ):
+            with self.subTest(connected=connected, fields=fields):
+                _, frame, read = self.sample(fields, {"PDTR": 30, "PSTR": 27}, connected)
+                read.assert_not_called()
+                self.assertEqual("DIRECT" in frame, direct)
 
 
 class TestCrossMacHardwareMatrix(unittest.TestCase):

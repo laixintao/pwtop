@@ -194,6 +194,12 @@ reported minimum, maximum and target speeds. pwtop only reads the fan controller
 
 ### MacBook sensor readings
 
+When a MacBook is plugged in and `AppleSmartBattery` omits a wattmeter,
+pwtop checks AppleSMC for the missing DC input (`PDTR` or `PD0R`) or
+system load (`PSTR`). Run `pwtop --plain --no-top` to see the source of
+each reading. The cyan input arrow requires both input and load above
+0.1 W. The charger rating alone cannot establish that power is flowing.
+
 INPUT shows DC power reaching the Mac after adapter conversion. While
 charging, this power splits between SYSTEM and CHG. Adapter efficiency
 (`AC→DC` on narrow screens) is estimated from the ratio of macOS

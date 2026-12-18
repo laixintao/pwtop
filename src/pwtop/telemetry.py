@@ -737,7 +737,7 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
         lines.append(f"Battery health: {b.health_percent:.1f} %")
     lines.append(f"Net battery power (+ charging, - discharging): {quantity(b.net_power_w, 'W', precision=3)}")
     load = snapshot.effective_system_load_w
-    source = "telemetry"
+    source = t.load_sensor or "telemetry"
     if load is not None and load != t.system_load_w:
         source = "estimated from input and battery" if snapshot.is_external_connected else "estimated from battery"
     lines.append(f"System load power ({source}): {quantity(load, 'W', precision=3)}")
@@ -784,7 +784,8 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
         )
         if t.adapter_efficiency is not None:
             lines.append(f"Estimated adapter efficiency: {t.adapter_efficiency:.1%}")
-        lines.append(f"DC input power (telemetry): {quantity(t.system_power_in_w, 'W', precision=3)}")
+        source = t.input_sensor or "telemetry"
+        lines.append(f"DC input power ({source}): {quantity(t.system_power_in_w, 'W', precision=3)}")
         lines.append(
             f"Input voltage / current (telemetry): "
             f"{quantity(t.system_voltage_in_mv, 'V', 1000)} / {quantity(t.system_current_in_ma, 'A', 1000)}"
@@ -802,6 +803,24 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
         note += " DC input at the Mac supplies system load and battery charging. Adapter loss occurs upstream."
     lines.append(note)
     return "\n".join(lines)
+
+
+def _macbook_ac_power(telemetry: Optional[PowerTelemetry]) -> Optional[PowerTelemetry]:
+    """Supplement missing AC readings without replacing explicit zeros or battery data."""
+    t = telemetry or PowerTelemetry()
+    if t.system_power_in_mw is not None and t.system_load_mw is not None:
+        return telemetry
+
+    sensors = read_power_sensors()
+    if t.system_power_in_mw is None:
+        for key in ("PDTR", "PD0R"):
+            if key in sensors:
+                t = replace(t, system_power_in_mw=round(sensors[key] * 1000), input_sensor=key)
+                break
+    # The battery can supply part of the load. Never use PSTR as an input reading.
+    if t.system_load_mw is None and "PSTR" in sensors:
+        t = replace(t, system_load_mw=round(sensors["PSTR"] * 1000), load_sensor="PSTR")
+    return t if t.input_sensor or t.load_sensor else telemetry
 
 
 class SystemTelemetryProvider:
@@ -851,6 +870,8 @@ class SystemTelemetryProvider:
         battery = snap.battery
         if battery is None:
             return snap
+        if snap.is_external_connected:
+            snap = replace(snap, telemetry=_macbook_ac_power(snap.telemetry))
         if battery.temperature_c is None or not battery.cell_voltages_mv:
             temp, cells = read_battery_sensors(battery.voltage_mv)
             battery = replace(

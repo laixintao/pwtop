@@ -123,6 +123,7 @@ class TestChargeReason(unittest.TestCase):
             snap = self.snapshot(PowerTelemetryData={**data, **override})
             self.assertNotEqual(snap.charge_reason, ChargeReason.DEFICIT)
 
+    @patch("pwtop.telemetry.read_power_sensors", return_value={})
     @patch("pwtop.telemetry.read_fans", return_value=(FanSpeed(1, 1500),))
     @patch("pwtop.telemetry.read_battery_sensors", return_value=(None, ()))
     @patch("pwtop.telemetry.ComponentSampler")
