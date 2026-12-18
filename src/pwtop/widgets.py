@@ -1196,7 +1196,7 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
         canvas.put_right(cpu_x, first_y, col_w, "CPU %", fg=theme.muted)
         canvas.put_right(impact_x, first_y, col_w, "Impact" if s.lang == "en" else "能耗影响", fg=theme.muted)
         canvas.put_right(power_x, first_y, col_w, "Power" if s.lang == "en" else "功率", fg=theme.muted)
-        header_h = 2 if max_rows >= len(scored) + 2 else 1
+        header_h = 2
         first_y += header_h
         max_rows -= header_h
 
@@ -1204,16 +1204,15 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
     top_weight = max((w_val for _, w_val, _ in visible), default=1.0)
     top_weight = max(top_weight, 0.01)
 
-    # Give each bar its own row only when the whole ranking still fits.
-    stride = min(3, max_rows // len(visible))
+    # Detailed rows always keep name, bar and numbers on one line: a stride
+    # that flips with the consumer count makes the whole panel jump between
+    # layouts. Compact mode may still give each bar its own row.
+    stride = 1 if detailed else min(3, max_rows // len(visible))
     val_w = 11 if inner_w >= 44 else 6
     if detailed:
-        name_w = cpu_x - inner_x - 3
-        bar_x, bar_w = inner_x + 2, name_w
-        if stride == 1:
-            name_w = min(26, max(13, name_w // 2))
-            bar_x += name_w + 1
-            bar_w -= name_w + 1
+        name_w = min(26, max(13, (cpu_x - inner_x - 3) // 2))
+        bar_x = inner_x + 3 + name_w
+        bar_w = cpu_x - bar_x - 1
     elif stride > 1:
         name_w = inner_w - val_w - 3
         bar_x, bar_w = inner_x + 2, inner_w - 2
