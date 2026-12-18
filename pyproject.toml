@@ -1,6 +1,6 @@
 [project]
 name = "pwtop"
-version = "1.0.8"
+version = "1.0.9"
 description = "Zero-dependency TrueColor macOS battery, USB PD charger & power topology TUI monitor"
 readme = "README.md"
 license = "MIT"
@@ -61,7 +61,7 @@ dev = [
 ]
 
 [tool.bumpversion]
-current_version = "1.0.8"
+current_version = "1.0.9"
 parse = "(?P<major>\\d+)\\.(?P<minor>\\d+)\\.(?P<patch>\\d+)"
 serialize = ["{major}.{minor}.{patch}"]
 commit = true
