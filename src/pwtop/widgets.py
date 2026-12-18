@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Optional
 
@@ -26,6 +26,8 @@ from .usb_flow import draw_usb_flow, port_label, usb_total, usb_watts
 
 DEFAULT_WINDOW_SEC = 120
 WINDOWS_SEC = (15, 30, 60, DEFAULT_WINDOW_SEC, 300, 600)
+_MIN_WIDTH, _MIN_HEIGHT = 52, 18
+_SPLIT_WIDTH = 90
 _WIDE_WIDTH = 198
 _METER_SAMPLES = 180  # Keep the live meters' original averaging window independent of replay.
 
@@ -36,7 +38,7 @@ class DashboardState:
     history: list[TelemetrySample]
     theme: Theme
     strings: Strings
-    consumers: list[PowerConsumer] = field(default_factory=list)
+    consumers: Optional[list[PowerConsumer]] = None
     interval_sec: float = 2.0
     paused: bool = False
     is_demo: bool = False
@@ -48,10 +50,25 @@ class DashboardState:
     toast_message: Optional[str] = None
     window_sec: Optional[int] = None  # None follows the live default until the user zooms.
     replay_index: Optional[int] = None
+    show_top: bool = True
 
     @property
     def is_desktop(self) -> bool:
         return self.snapshot is not None and self.snapshot.status == PowerStatus.NO_BATTERY
+
+    @property
+    def desktop_without_power(self) -> bool:
+        snap = self.snapshot
+        return (snap is not None and snap.status == PowerStatus.NO_BATTERY
+                and (not self.history or snap.effective_system_load_w is None))
+
+    def consumers_visible(self, width: int, height: int) -> bool:
+        """Use the same layout rules for single-shot sampling and drawing."""
+        if not self.show_top or width < _MIN_WIDTH or height < _MIN_HEIGHT:
+            return False
+        if self.is_desktop:
+            return self.desktop_without_power or width >= 80
+        return width >= _SPLIT_WIDTH and self.right_panel_mode == "top"
 
     def history_duration(self, width: int) -> int:
         if self.window_sec is not None:
@@ -323,11 +340,13 @@ def _dashboard_grid(w: int, body_h: int, state: DashboardState, *, screen_w: int
 def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
     theme = state.theme
     s = state.strings
-    canvas = Canvas(width, height, fg=theme.text, bg=theme.bg)
+    canvas = Canvas(width, height, fg=theme.text, bg=theme.bg,
+                    anim_frame=None if state.paused else state.anim_frame)
 
-    if width < 52 or height < 18:
+    if width < _MIN_WIDTH or height < _MIN_HEIGHT:
         canvas.put_centered(0, max(0, height // 2 - 1), width, "pwtop", fg=theme.text, bold=True)
-        canvas.put_centered(0, min(height - 1, height // 2 + 1), width, f"{width}x{height} (min 80x24)", fg=theme.warn)
+        canvas.put_centered(0, min(height - 1, height // 2 + 1), width,
+                            f"{width}x{height} (min {_MIN_WIDTH}x{_MIN_HEIGHT})", fg=theme.warn)
         return canvas
 
     snap = state.snapshot
@@ -356,16 +375,17 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
         chart_h = body_h - grid.height
         cur_y = body_top + grid.height
         if chart_h >= 5:
-            split = inner_w >= 88 or (state.is_desktop and inner_w >= 78)
-            flow = split and not state.is_desktop and state.right_panel_mode == "battery_wave"
-            modes = ("input", "load") if state.is_desktop or flow else ("input", "load", "battery")
+            flow = width >= _SPLIT_WIDTH and not state.is_desktop and state.right_panel_mode == "battery_wave"
+            ranking = state.consumers_visible(width, height)
+            modes: tuple[str, ...] = ("input", "load") if state.is_desktop or flow else ("input", "load", "battery")
             if state.chart_mode != "all":
                 modes = (state.chart_mode,)
-            if state.is_desktop and (snap.effective_system_load_w is None or not state.history):
+            if ranking and state.desktop_without_power:
                 _draw_top_consumers_panel(canvas, x, cur_y, inner_w, chart_h, state)
-            elif not split or (flow and state.chart_mode == "battery"):
-                _draw_power_history(canvas, x, cur_y, inner_w, chart_h, state, modes, battery_flow=flow)
-            elif flow:
+            elif ranking:
+                _draw_power_history(canvas, x, cur_y, chart_w, chart_h, state, modes)
+                _draw_top_consumers_panel(canvas, x + inner_w - consumers_w, cur_y, consumers_w, chart_h, state)
+            elif flow and state.chart_mode != "battery":
                 # Paired plots need equal widths to share time and power axes.
                 plot_w = (inner_w - 1) // 2
                 scale = modes + ("battery",)
@@ -373,8 +393,7 @@ def render_dashboard(width: int, height: int, state: DashboardState) -> Canvas:
                 _draw_power_history(canvas, x + inner_w - plot_w, cur_y, plot_w, chart_h, state, ("battery",),
                                     battery_flow=True, scale_modes=scale)
             else:
-                _draw_power_history(canvas, x, cur_y, chart_w, chart_h, state, modes)
-                _draw_top_consumers_panel(canvas, x + inner_w - consumers_w, cur_y, consumers_w, chart_h, state)
+                _draw_power_history(canvas, x, cur_y, inner_w, chart_h, state, modes, battery_flow=flow)
 
     _draw_footer(canvas, x + 1, height - 1, inner_w - 2, state)
 
@@ -400,14 +419,13 @@ def _draw_topbar(canvas: Canvas, x: int, y: int, width: int, state: DashboardSta
         cx += 1
         cx += canvas.put_text(cx, y, f"[{s.demo_badge}]", fg=theme.warn, bold=True)
 
-    dot = "●" if (not state.paused and state.anim_frame % 2 == 0) else "○"
     dot_c = theme.warn if state.paused else theme.good
     ts = snap.sample_time.strftime("%H:%M:%S") if snap else "--:--:--"
     rate = s.paused_badge.lower() if state.paused else f"{state.interval_sec:g}s"
     right_txt = f"{ts}  {rate}  {theme.name}  "
     rx = max(cx + 2, x + width - text_width(right_txt) - 2)
     rx += canvas.put_text(rx, y, right_txt, fg=theme.muted)
-    canvas.put_text(rx, y, dot, fg=dot_c, bold=True)
+    canvas.put_pulse(rx, y, "○", dot_c, period=2)
 
 
 def _draw_stepped_pipe(
@@ -417,8 +435,6 @@ def _draw_stepped_pipe(
     y_from: int,
     y_to: int,
     color: Color,
-    frame: int,
-    paused: bool,
     label: str = "",
     watts: Optional[float] = None,
 ) -> None:
@@ -455,10 +471,11 @@ def _draw_stepped_pipe(
 
     # Keep a few moving dots on long runs without obscuring the elbows.
     stride = max(6, len(path) // 4)
-    phase = 0 if paused else (frame % stride)
     for idx, (px, py, ch) in enumerate(path):
-        is_pulse = not paused and ch in ("━", "┃") and (idx - phase) % stride == 0
-        canvas.put_char(px, py, "●" if is_pulse else ch, fg=color, bold=True)
+        if ch in ("━", "┃"):
+            canvas.put_pulse(px, py, ch, color, period=stride, offset=idx)
+        else:
+            canvas.put_char(px, py, ch, fg=color, bold=True)
 
     # Leave short connections clear of text.
     width = x_end - x_start + 1
@@ -863,8 +880,7 @@ def _draw_hero_cards(
         canvas.put_char(vx, y_in + in_h - 1, "┬", fg=theme.good, bold=True)
         bridge_h = y_batt - y_bridge
         for i in range(bridge_h):
-            pulse = not state.paused and state.anim_frame % (bridge_h + 1) == i
-            canvas.put_char(vx, y_bridge + i, "●" if pulse else "┃", fg=theme.good, bold=True)
+            canvas.put_pulse(vx, y_bridge + i, "┃", theme.good, period=bridge_h + 1, offset=i)
         chg_lbl = f"CHG +{meter_net:.1f}W" if s.lang == "en" else f"充入 +{meter_net:.1f}W"
         label_x = vx - text_width(chg_lbl) - 1 if stacked else vx + 2
         canvas.put_text(label_x, y_bridge + bridge_h // 2, chg_lbl, fg=theme.good, bold=True)
@@ -892,8 +908,6 @@ def _draw_hero_cards(
             y_from=y_in_out,
             y_to=y_sys_in_top,
             color=theme.accent,
-            frame=state.anim_frame,
-            paused=state.paused,
             label=("DIRECT" if wire_w >= _WIRE_WIDTH else "IN") if s.lang == "en" else "直供",
             watts=direct_w,
         )
@@ -929,8 +943,6 @@ def _draw_hero_cards(
         y_from=y_batt_out,
         y_to=y_sys_in_bot,
         color=theme.warn,
-        frame=state.anim_frame,
-        paused=state.paused,
         label=("BATTERY" if wire_w >= _WIRE_WIDTH else "PWR") if s.lang == "en" else "供电",
         watts=abs(meter_net) if meter_net is not None else None,
     )
@@ -1137,7 +1149,7 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
         right_lbl = s.energy_impact
     title = "TOP CONSUMERS" if s.lang == "en" else "耗电排行"
 
-    items = list(state.consumers)
+    items = list(state.consumers or ())
     if snap and snap.telemetry:
         for output in snap.telemetry.usb_outputs:
             if output.power_mw is not None and output.power_mw > 0:
@@ -1150,13 +1162,11 @@ def _draw_top_consumers_panel(canvas: Canvas, x: int, y: int, w: int, h: int, st
     inner_w = max(10, w - 4)
     max_rows = h - 2
     if not items:
-        canvas.put_centered(
-            inner_x,
-            y + h // 2,
-            inner_w,
-            "Sampling top energy..." if s.lang == "en" else "正在采集耗电排行…",
-            fg=theme.muted,
-        )
+        if state.consumers is None:
+            message = "Sampling top energy..." if s.lang == "en" else "正在采集耗电排行…"
+        else:
+            message = "No process data" if s.lang == "en" else "暂无进程数据"
+        canvas.put_centered(inner_x, y + h // 2, inner_w, message, fg=theme.muted)
         return
 
     # Allocate proportional estimated Watts across process consumers based on Energy Impact share
@@ -1519,7 +1529,8 @@ def _draw_power_history(
     visible = _history_window(state, canvas.width)
     if not visible:
         canvas.draw_box(x, y, w, h, border_fg=theme.border, title=title, title_fg=theme.muted)
-        canvas.put_centered(x + 2, y + h // 2, w - 4, s.chart_waiting, fg=theme.muted)
+        message = s.not_available if state.is_desktop else s.chart_waiting
+        canvas.put_centered(x + 2, y + h // 2, w - 4, message, fg=theme.muted)
         return
 
     duration = state.history_duration(canvas.width)
@@ -1709,9 +1720,9 @@ def _draw_desktop_input(canvas: Canvas, x: int, y: int, w: int, h: int, state: D
         for row in range(h):
             canvas.put_char(divider, y + row, "│", fg=theme.border)
         readings = (("V", f"{voltage:.2f}V" if voltage else "—"), ("A", t.dc_current_text))
-        for row, (unit, value) in enumerate(readings, y):
+        for row, (unit, reading) in enumerate(readings, y):
             canvas.put_text(divider + 2, row, unit, fg=theme.muted, bold=True)
-            canvas.put_right(divider + 2, row, va_w, value, fg=theme.text, bold=True)
+            canvas.put_right(divider + 2, row, va_w, reading, fg=theme.text, bold=True)
         canvas.put_text(divider + 2, y + h - 1, "DC IN" if s.lang == "en" else "直流输入", fg=theme.muted)
         divider += va_w + 3
 
@@ -1742,7 +1753,7 @@ def _draw_footer(canvas: Canvas, x: int, bar_y: int, width: int, state: Dashboar
         ("space", "pause" if s.lang == "en" else "暂停"),
         ("1/2/5", "rate" if s.lang == "en" else "频率"),
         ("g", "chart" if s.lang == "en" else "图表"),
-        ("v", "top/flow" if s.lang == "en" else "排行/波形"),
+        ("v", s.flow_toggle(state.show_top, short=True)),
         ("c", "copy" if s.lang == "en" else "复制"),
         ("t", "theme" if s.lang == "en" else "主题"),
         ("l", "lang" if s.lang == "en" else "中/EN"),
@@ -1768,7 +1779,7 @@ def _draw_footer(canvas: Canvas, x: int, bar_y: int, width: int, state: Dashboar
 def _draw_help_modal(canvas: Canvas, width: int, height: int, state: DashboardState) -> None:
     theme = state.theme
     s = state.strings
-    rows = s.help_rows
+    rows = s.help_rows(show_top=state.show_top)
     if state.is_desktop:
         graph_hint = "Cycle input and system power" if s.lang == "en" else "切换功率曲线 (全部/输入/负载)"
         rows = [(key, graph_hint if key == "g" else desc) for key, desc in rows

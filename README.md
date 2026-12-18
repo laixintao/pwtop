@@ -74,7 +74,31 @@ pwtop --once
 
 # Print a plain-text power report and exit
 pwtop --plain
+
+# Skip the process ranking for a faster report without application names
+pwtop --plain --no-top
+
+# Give power history the full width of the live dashboard
+pwtop --no-top
 ```
+
+### Single snapshots and process sampling
+
+`--once` and redirected output wait for a sample from macOS `top` when
+the dashboard shows the process ranking. On a MacBook, the ranking fits
+at 90 columns or wider. `--plain` includes the ranking when available,
+along with battery capacity, health and system load on battery or AC.
+The report labels load estimates when the direct reading is missing.
+
+The `top` command takes two readings a second apart. Use `--no-top` to
+skip that wait and omit process names from the dashboard, plain reports
+and clipboard copies. USB devices and their power readings remain visible.
+In the live dashboard, Space pauses sensor polling and animation and
+prevents new `top` samples until you resume.
+
+If the main power reading fails, single snapshots exit with status 1 and
+write the error to stderr. If only `top` fails, the power readings are still
+available.
 
 ### Reading power history
 
@@ -260,6 +284,7 @@ make patch   # or make minor / make major
 │       ├── i18n.py
 │       └── app.py
 └── tests/
+    ├── test_app.py
     ├── test_pwtop.py
     ├── test_components.py
     ├── test_fans_charging.py

@@ -189,9 +189,10 @@ def draw_usb_flow(
             gap += int(arrow_on_border)
         canvas.put_char(sx, sy, joint, fg=color, bold=True)
         for i in range(1, gap):
-            pulse = not state.paused and state.anim_frame % gap == i - 1
-            ch = "●" if pulse else line
-            canvas.put_char(sx + i * dx, sy + i * dy, ch if active else idle, fg=color, bold=True)
+            if active:
+                canvas.put_pulse(sx + i * dx, sy + i * dy, line, color, period=gap, offset=i - 1)
+            else:
+                canvas.put_char(sx + i * dx, sy + i * dy, idle, fg=color, bold=True)
         canvas.put_char(sx + gap * dx, sy + gap * dy, arrow if active else idle, fg=color, bold=True)
 
     if boxed:

@@ -7,7 +7,6 @@ import math
 import plistlib
 import subprocess
 import threading
-import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Optional
@@ -355,7 +354,8 @@ def format_duration(minutes: int, hours_unit: str = "h", minutes_unit: str = "mi
 def _clean_str(value: Any) -> Optional[str]:
     if not isinstance(value, str):
         return None
-    stripped = value.strip()
+    # Device and process names go straight to the terminal and clipboard.
+    stripped = "".join(ch for ch in value if ch.isprintable()).strip()
     return stripped if stripped else None
 
 
@@ -670,14 +670,22 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
         device = f" · {port.device}" if port.device else ""
         return port.label + position + device
 
+    def append_consumers() -> None:
+        if consumers:
+            lines.append("\nTop consumers (relative energy impact, CPU):")
+            for item in consumers:
+                lines.append(f"  {item.name}: {item.energy_impact:.1f}, {item.cpu_percent:.1f}%")
+
     lines: list[str] = []
     lines.append(f"Sample time: {snapshot.sample_time.astimezone().isoformat(timespec='seconds')}")
     lines.append(f"Mac model: {snapshot.mac_model}")
+    if snapshot.chip_name:
+        lines.append(f"Processor: {snapshot.chip_name}")
     for fan in snapshot.fans:
-        details = [f"{label} {value}" for label, value in (
+        speeds = [f"{label} {value}" for label, value in (
             ("min", fan.minimum), ("max", fan.maximum), ("target", fan.target)
         ) if value is not None]
-        suffix = f" ({', '.join(details)})" if details else ""
+        suffix = f" ({', '.join(speeds)})" if speeds else ""
         lines.append(f"Fan {fan.number}: {fan.rpm} RPM{suffix}")
 
     t = snapshot.telemetry or PowerTelemetry()
@@ -693,8 +701,6 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
         lines.append(f"Total USB output: {quantity(t.usb_power_out_w, 'W', precision=3)}")
 
     if not snapshot.battery or not snapshot.battery.is_installed:
-        if snapshot.chip_name:
-            lines.append(f"Processor: {snapshot.chip_name}")
         lines.append("Power source: AC (no internal battery)")
         src_in = t.input_sensor or ("estimated from load" if not t.system_power_in_w and t.system_load_w else None)
         src_load = t.load_sensor or ("estimated from input" if not t.system_load_w and t.system_power_in_w else None)
@@ -706,10 +712,7 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
             lines.append(f"{label}: {quantity(value, 'W')}{suffix}")
         if t.system_voltage_in_v or t.system_current_in_a:
             lines.append(f"DC voltage / current: {quantity(t.system_voltage_in_v, 'V')} / {t.dc_current_text}")
-        if consumers:
-            lines.append("\nTop consumers (relative energy impact, CPU):")
-            for item in consumers:
-                lines.append(f"  {item.name}: {item.energy_impact:.1f}, {item.cpu_percent:.1f}%")
+        append_consumers()
         return "\n".join(lines)
 
     status_map = {
@@ -723,7 +726,21 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
     b = snapshot.battery
     lines.append(f"Status: {status_map[snapshot.status]}")
     lines.append(f"Battery level: {quantity(b.level_percent, '%')}")
+    for label, capacity in (
+        ("Remaining", b.raw_current_capacity_mah),
+        ("Full charge", b.raw_max_capacity_mah),
+        ("Design", b.design_capacity_mah),
+    ):
+        if capacity is not None:
+            lines.append(f"{label} capacity: {capacity} mAh")
+    if b.health_percent is not None:
+        lines.append(f"Battery health: {b.health_percent:.1f} %")
     lines.append(f"Net battery power (+ charging, - discharging): {quantity(b.net_power_w, 'W', precision=3)}")
+    load = snapshot.effective_system_load_w
+    source = "telemetry"
+    if load is not None and load != t.system_load_w:
+        source = "estimated from input and battery" if snapshot.is_external_connected else "estimated from battery"
+    lines.append(f"System load power ({source}): {quantity(load, 'W', precision=3)}")
     lines.append(f"Battery voltage / current: {quantity(b.voltage_mv, 'V', 1000)} / {quantity(b.current_ma, 'A', 1000)}")
     if b.temperature_c is not None:
         lines.append(f"Battery temperature: {b.temperature_c:.1f} °C")
@@ -772,7 +789,6 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
             f"Input voltage / current (telemetry): "
             f"{quantity(t.system_voltage_in_mv, 'V', 1000)} / {quantity(t.system_current_in_ma, 'A', 1000)}"
         )
-        lines.append(f"System load power (telemetry): {quantity(t.system_load_w, 'W', precision=3)}")
         if c.usb_pd_profiles:
             prof_text = "; ".join(
                 f"{quantity(p.max_voltage_mv, 'V', 1000)} × {quantity(p.max_current_ma, 'A', 1000)}"
@@ -780,10 +796,11 @@ def render_plain_text_report(snapshot: PowerSnapshot, consumers: Optional[list[P
             )
             lines.append(f"USB PD profiles: {prof_text}")
 
-    lines.append(
-        "\nNote: System readings may refresh at different times. "
-        "DC input at the Mac supplies system load and battery charging. Adapter loss occurs upstream."
-    )
+    append_consumers()
+    note = "\nNote: System readings may refresh at different times."
+    if snapshot.is_external_connected:
+        note += " DC input at the Mac supplies system load and battery charging. Adapter loss occurs upstream."
+    lines.append(note)
     return "\n".join(lines)
 
 
@@ -946,7 +963,9 @@ class DemoTelemetryProvider:
             load_mw = round(16500 + w1 * 3800 + w2 * 1400)
             voltage_mv = int(11840 - w1 * 30)
             current_ma = -round(load_mw * 1000 / voltage_mv)
-            outputs = (USBOutput(PowerPort(3, location="right", device="iPhone"), 7515, 5010, 1500),)
+            outputs: tuple[USBOutput, ...] = (
+                USBOutput(PowerPort(3, location="right", device="iPhone"), 7515, 5010, 1500),
+            )
             if scenario == DemoScenario.USB:
                 outputs += (
                     USBOutput(PowerPort(1, location="left-back", device="AirPods Pro"), 85, 5000, 17),
@@ -1134,7 +1153,7 @@ def parse_macos_top_power(stdout: str, limit: int = 12) -> list[PowerConsumer]:
     lines = stdout.splitlines()
     last_header_idx = -1
     for idx, line in enumerate(lines):
-        if line.startswith("PID") and "COMMAND" in line and "POWER" in line:
+        if line.lstrip().startswith("PID") and "COMMAND" in line and "POWER" in line:
             last_header_idx = idx
     if last_header_idx == -1:
         return []
@@ -1151,14 +1170,15 @@ def parse_macos_top_power(stdout: str, limit: int = 12) -> list[PowerConsumer]:
         pid_cmd = left.split(None, 1)
         if len(pid_cmd) != 2:
             continue
-        _pid, raw_cmd = pid_cmd
-        raw_cmd = raw_cmd.strip()
-        if raw_cmd == "top":
+        raw_cmd = _clean_str(pid_cmd[1])
+        if not raw_cmd or raw_cmd == "top":
             continue
         try:
             cpu_val = float(cpu_str)
             power_val = float(power_str)
         except ValueError:
+            continue
+        if not (math.isfinite(cpu_val) and math.isfinite(power_val)) or cpu_val < 0 or power_val < 0:
             continue
         if power_val <= 0.05 and cpu_val <= 0.2:
             continue
@@ -1183,9 +1203,10 @@ class TopConsumersMonitor:
 
     def __init__(self, refresh_sec: float = 3.0) -> None:
         self.refresh_sec = max(2.0, refresh_sec)
-        self._lock = threading.Lock()
-        self._consumers: list[PowerConsumer] = []
-        self._stop_event = threading.Event()
+        self._condition = threading.Condition()
+        self._consumers: Optional[list[PowerConsumer]] = None
+        self._paused = False
+        self._stopped = False
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
@@ -1195,11 +1216,19 @@ class TopConsumersMonitor:
         self._thread.start()
 
     def stop(self) -> None:
-        self._stop_event.set()
+        with self._condition:
+            self._stopped = True
+            self._condition.notify_all()
 
-    def latest(self) -> list[PowerConsumer]:
-        with self._lock:
-            return list(self._consumers)
+    def set_paused(self, paused: bool) -> None:
+        with self._condition:
+            self._paused = paused
+            self._condition.notify_all()
+
+    def latest(self) -> Optional[list[PowerConsumer]]:
+        """None until the first attempt finishes, then a possibly empty sample."""
+        with self._condition:
+            return None if self._consumers is None else list(self._consumers)
 
     def sample_once(self) -> list[PowerConsumer]:
         limit = 35
@@ -1209,18 +1238,24 @@ class TopConsumersMonitor:
                 check=True,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=6,
             )
             # Keep the whole top sample. The ranking can show more rows in
             # tall terminals without changing estimates when it is resized.
             parsed = parse_macos_top_power(res.stdout, limit=limit)
-            with self._lock:
-                self._consumers = parsed
-            return parsed
         except (OSError, subprocess.SubprocessError):
-            return self.latest()
+            parsed = []
+        with self._condition:
+            self._consumers = parsed
+        return parsed
 
     def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._stopped or not self._paused)
+                if self._stopped:
+                    return
             self.sample_once()
-            self._stop_event.wait(self.refresh_sec)
+            with self._condition:
+                self._condition.wait_for(lambda: self._stopped or self._paused, timeout=self.refresh_sec)

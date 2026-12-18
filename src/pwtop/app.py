@@ -17,6 +17,7 @@ import tty
 from typing import Optional
 
 from . import __version__
+from .canvas import Canvas
 from .i18n import Strings, detect_default_lang
 from .telemetry import (
     DemoScenario,
@@ -34,6 +35,7 @@ from .widgets import DEFAULT_WINDOW_SEC, WINDOWS_SEC, DashboardState, render_das
 
 _CHART_MODES = ("all", "input", "load", "battery")
 _DEMO_SCENARIOS = tuple(DemoScenario)
+_ANIMATION_INTERVAL = 0.25
 
 
 def _positive_interval(value: str) -> float:
@@ -70,12 +72,14 @@ class PwtopApp:
         lang: str = "en",
         is_demo: bool = False,
         preload_demo_history: bool = False,
+        show_top: bool = True,
     ) -> None:
         self.provider = provider
         self.interval_sec = interval_sec
         self.theme_index = THEMES.index(theme) if theme in THEMES else 0
         self.lang = lang
         self.is_demo = is_demo
+        self.show_top = show_top
         self.paused = False
         self.chart_mode_index = 0
         self.window_sec: Optional[int] = None
@@ -90,18 +94,17 @@ class PwtopApp:
         self.toast_until: float = 0.0
         self.snapshot: Optional[PowerSnapshot] = None
         self.history: list[TelemetrySample] = []
-        self.top_consumers: list[PowerConsumer] = []
+        self.top_consumers: Optional[list[PowerConsumer]] = None
         # Keep the entire widest window even at the fastest polling rate (0.5s).
         self.max_history = 2 * WINDOWS_SEC[-1] + 1
         self._resized = False
         self._running = True
-        self._top_monitor: Optional[TopConsumersMonitor] = None if is_demo else TopConsumersMonitor(refresh_sec=3.0)
+        self._top_monitor = TopConsumersMonitor() if show_top and not is_demo else None
 
         if preload_demo_history and isinstance(provider, DemoTelemetryProvider):
             self.history = DemoTelemetryProvider.make_demo_history(
                 provider.scenario, count=58, interval_sec=interval_sec
             )
-            self.top_consumers = DemoTelemetryProvider.make_demo_consumers(step=0)
 
     @property
     def theme(self) -> Theme:
@@ -119,7 +122,7 @@ class PwtopApp:
     def is_desktop(self) -> bool:
         return self.snapshot is not None and self.snapshot.status == PowerStatus.NO_BATTERY
 
-    def poll_once(self, *, wait_for_consumers: bool = False) -> None:
+    def poll_once(self, *, wait_for_consumers: bool = False, frame_size: Optional[tuple[int, int]] = None) -> None:
         try:
             snap = self.provider.read_snapshot()
             if self.snapshot and self.is_desktop != (snap.status == PowerStatus.NO_BATTERY):
@@ -137,27 +140,26 @@ class PwtopApp:
                     del self.history[:dropped]
                     if self.replay_index is not None:
                         self.replay_index = max(0, self.replay_index - dropped)
-            if self.is_demo and isinstance(self.provider, DemoTelemetryProvider):
+            if self.show_top and self.is_demo and isinstance(self.provider, DemoTelemetryProvider):
                 self.top_consumers = DemoTelemetryProvider.make_demo_consumers(step=self.provider.step)
             elif self._top_monitor is not None:
-                # Snapshot output has no background thread to populate the desktop ranking.
-                if wait_for_consumers and self.is_desktop:
+                # Single shots have no background sampler. Only wait for top
+                # when the report or dashboard will actually use its results.
+                if wait_for_consumers and (frame_size is None or self.build_state().consumers_visible(*frame_size)):
                     self.top_consumers = self._top_monitor.sample_once()
-                else:
+                elif not self.paused:
                     self.top_consumers = self._top_monitor.latest()
         except Exception as exc:  # noqa: BLE001
-            self.error_message = str(exc)
+            self.error_message = str(exc) or type(exc).__name__
 
     def build_state(self) -> DashboardState:
         now = time.monotonic()
         toast = self.toast_message if now < self.toast_until else None
-        consumers = self.top_consumers
-        if not consumers and self._top_monitor is not None:
-            consumers = self._top_monitor.latest()
         return DashboardState(
             snapshot=self.snapshot,
             history=self.history,
-            consumers=consumers,
+            consumers=self.top_consumers,
+            show_top=self.show_top,
             theme=self.theme,
             strings=self.strings,
             interval_sec=self.interval_sec,
@@ -198,18 +200,16 @@ class PwtopApp:
             self._running = False
         elif ch in ("r", "R"):
             self.poll_once()
-            self.set_toast(self.strings.refreshed_toast, 1.2)
-        elif ch in (" ", "p", "P"):
-            self.paused = not self.paused
-        elif ch == "1":
-            self.interval_sec = 1.0
-            self.paused = False
-        elif ch == "2":
-            self.interval_sec = 2.0
-            self.paused = False
-        elif ch == "5":
-            self.interval_sec = 5.0
-            self.paused = False
+            if not self.error_message:
+                self.set_toast(self.strings.refreshed_toast, 1.2)
+        elif ch in (" ", "p", "P", "1", "2", "5"):
+            if ch.isdigit():
+                self.interval_sec = float(ch)
+                self.paused = False
+            else:
+                self.paused = not self.paused
+            if self._top_monitor is not None:
+                self._top_monitor.set_paused(self.paused)
         elif ch in ("+", "=", "-", "_"):
             current = self.window_sec or self._display_window_sec
             index = WINDOWS_SEC.index(current) + (-1 if ch in ("+", "=") else 1)
@@ -232,7 +232,7 @@ class PwtopApp:
             self.lang = "en" if self.lang == "zh" else "zh"
         elif ch in ("c", "C"):
             if self.snapshot is not None:
-                report = render_plain_text_report(self.snapshot, self.build_state().consumers)
+                report = render_plain_text_report(self.snapshot, self.top_consumers)
                 if _copy_to_clipboard(report):
                     self.set_toast(self.strings.copied_toast, 2.2)
                 else:
@@ -247,20 +247,29 @@ class PwtopApp:
         elif ch in ("?", "h", "H"):
             self.show_help = True
 
-    def render_frame(self, width: int, height: int, truecolor: bool = True, full_screen: bool = True) -> str:
+    def _draw_dashboard(self, width: int, height: int) -> Canvas:
         state = self.build_state()
         self._display_window_sec = state.history_duration(width)
-        canvas = render_dashboard(width, height, state)
-        return canvas.render_ansi(truecolor=truecolor, full_screen=full_screen)
+        return render_dashboard(width, height, state)
+
+    def render_frame(self, width: int, height: int, truecolor: bool = True, full_screen: bool = True) -> str:
+        return self._draw_dashboard(width, height).render_ansi(truecolor=truecolor, full_screen=full_screen)
+
+    def run_once(self, *, size: Optional[tuple[int, int]] = None, truecolor: bool = True) -> int:
+        """Print a dashboard at the requested size, or a plain report without a size."""
+        self.poll_once(wait_for_consumers=True, frame_size=size)
+        if self.error_message or self.snapshot is None:
+            print(f"Failed to read power information: {self.error_message}", file=sys.stderr)
+            return 1
+        if size:
+            print(self.render_frame(*size, truecolor=truecolor, full_screen=False))
+        else:
+            print(render_plain_text_report(self.snapshot, self.top_consumers))
+        return 0
 
     def run_interactive(self, truecolor: bool = True) -> int:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
-            # Non-TTY fallback: render one frame
-            self.poll_once(wait_for_consumers=True)
-            cols, rows = shutil.get_terminal_size((108, 34))
-            sys.stdout.write(self.render_frame(cols, rows, truecolor=truecolor, full_screen=False) + "\n")
-            sys.stdout.flush()
-            return 0
+            return self.run_once(size=shutil.get_terminal_size((108, 34)), truecolor=truecolor)
 
         stdin_fd = sys.stdin.fileno()
         old_termios = termios.tcgetattr(stdin_fd)
@@ -283,9 +292,8 @@ class PwtopApp:
             sys.stdout.flush()
 
             self.poll_once()
-            last_poll = time.monotonic()
-            last_anim = time.monotonic()
-            dirty = True
+            last_poll = last_anim = time.monotonic()
+            canvas = None
 
             while self._running:
                 now = time.monotonic()
@@ -293,38 +301,55 @@ class PwtopApp:
                 if not self.paused and (now - last_poll) >= self.interval_sec:
                     self.poll_once()
                     last_poll = now
-                    dirty = True
+                    canvas = None
 
-                if (now - last_anim) >= 0.25:
-                    if not self.paused:
-                        self.anim_frame += 1
+                animate = not self.paused and now - last_anim >= _ANIMATION_INTERVAL
+                if animate:
+                    self.anim_frame += 1
                     last_anim = now
-                    dirty = True
+                    # The process ranking has its own sampling interval.
+                    if self._top_monitor is not None:
+                        latest = self._top_monitor.latest()
+                        if latest != self.top_consumers:
+                            self.top_consumers = latest
+                            canvas = None
+
+                if self.toast_message and now >= self.toast_until:
+                    self.toast_message = None
+                    canvas = None
 
                 if self._resized:
                     self._resized = False
-                    dirty = True
+                    canvas = None
 
-                if dirty:
-                    cols, rows = shutil.get_terminal_size((108, 34))
-                    frame = self.render_frame(cols, rows, truecolor=truecolor, full_screen=True)
+                frame = ""
+                if canvas is None:
+                    canvas = self._draw_dashboard(*shutil.get_terminal_size((108, 34)))
+                    frame = canvas.render_ansi(truecolor=truecolor)
+                elif animate:
+                    frame = canvas.render_pulses(self.anim_frame, truecolor=truecolor)
+                if frame:
                     sys.stdout.write(frame)
                     sys.stdout.flush()
-                    dirty = False
 
-                # Wait up to 80ms for instant keypress response
-                ready, _, _ = select.select([stdin_fd], [], [], 0.08)
+                # Input wakes select immediately. Bound the wait for resize and
+                # termination signals even while polling and animation are paused.
+                timeout = _ANIMATION_INTERVAL
+                if not self.paused:
+                    deadline = min(last_anim + _ANIMATION_INTERVAL, last_poll + self.interval_sec)
+                    timeout = max(0.0, deadline - time.monotonic())
+                ready, _, _ = select.select([stdin_fd], [], [], 0.08 if self._escape else timeout)
                 if ready:
                     raw = os.read(stdin_fd, 16)
                     if not raw:
                         break
                     self.handle_input(raw.decode("utf-8", errors="ignore"))
-                    dirty = True
+                    canvas = None
                 elif self._escape == "\x1b":
                     # A bare Escape closes help. Give arrow keys a read to complete.
                     self._escape = ""
                     self.show_help = False
-                    dirty = True
+                    canvas = None
 
         except KeyboardInterrupt:
             pass
@@ -395,6 +420,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override frame dimensions for --once (e.g. 112x34)",
     )
     parser.add_argument(
+        "--no-top",
+        action="store_true",
+        help="Skip the top command and omit the process ranking from the dashboard and reports",
+    )
+    parser.add_argument(
         "--no-color",
         action="store_true",
         help="Disable ANSI color escapes",
@@ -434,23 +464,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         lang=lang,
         is_demo=bool(args.demo),
         preload_demo_history=bool(args.demo and args.once),
+        show_top=not args.no_top,
     )
 
     if args.plain:
-        app.poll_once(wait_for_consumers=True)
-        if app.error_message:
-            print(f"Failed to read power information: {app.error_message}", file=sys.stderr)
-            return 1
-        assert app.snapshot is not None
-        print(render_plain_text_report(app.snapshot, app.top_consumers))
-        return 0
+        return app.run_once()
 
     if args.once:
-        app.poll_once(wait_for_consumers=True)
-        cols, rows = args.size or shutil.get_terminal_size((112, 34))
-        sys.stdout.write(app.render_frame(cols, rows, truecolor=truecolor, full_screen=False) + "\n")
-        sys.stdout.flush()
-        return 0
+        return app.run_once(size=args.size or shutil.get_terminal_size((112, 34)), truecolor=truecolor)
 
     return app.run_interactive(truecolor=truecolor)
 

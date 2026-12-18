@@ -128,15 +128,45 @@ class Cell:
     dim: bool = False
     reverse: bool = False
 
+    def sgr(self) -> str:
+        codes = ["0"]
+        if self.bold:
+            codes.append("1")
+        if self.dim:
+            codes.append("2")
+        if self.reverse:
+            codes.append("7")
+        if self.fg is not None:
+            codes.append(_fg_sgr(self.fg))
+        if self.bg is not None:
+            codes.append(_bg_sgr(self.bg))
+        return f"\033[{';'.join(codes)}m"
+
+
+@dataclass(frozen=True)
+class _Pulse:
+    x: int
+    y: int
+    cell: Cell
+    track: str
+    period: int
+    offset: int
+
+    def glyph(self, frame: int) -> str:
+        return "●" if (frame - self.offset) % self.period == 0 else self.track
+
 
 class Canvas:
     """2D character buffer with exact wide-character (CJK) handling and atomic ANSI output."""
 
-    def __init__(self, width: int, height: int, fg: Color = None, bg: Color = None) -> None:
+    def __init__(self, width: int, height: int, fg: Color = None, bg: Color = None,
+                 *, anim_frame: Optional[int] = None) -> None:
         self.width = max(1, width)
         self.height = max(1, height)
         self.default_fg = fg
         self.default_bg = bg
+        self._anim_frame = anim_frame
+        self._pulses: list[_Pulse] = []
         self.grid: list[list[Cell]] = [
             [Cell(" ", fg, bg) for _ in range(self.width)]
             for _ in range(self.height)
@@ -196,6 +226,36 @@ class Canvas:
         if w == 2:
             self.grid[y][x + 1] = Cell(_CONTINUATION, use_fg, use_bg, bold=bold, dim=dim, reverse=reverse)
         return w
+
+    def put_pulse(self, x: int, y: int, track: str, fg: Color, *, period: int, offset: int = 0) -> None:
+        """Draw a single-cell track and register its moving dot unless paused."""
+        if self.put_char(x, y, track, fg=fg, bold=True) and self._anim_frame is not None:
+            pulse = _Pulse(x, y, self.grid[y][x], track, period, offset)
+            pulse.cell.ch = pulse.glyph(self._anim_frame)
+            self._pulses.append(pulse)
+
+    def render_pulses(self, frame: int, truecolor: bool = True) -> str:
+        """Update only moving dots between dashboard redraws."""
+        if self._anim_frame is None:
+            return ""
+        self._anim_frame = frame
+        parts = []
+        for pulse in self._pulses:
+            cell = pulse.cell
+            glyph = pulse.glyph(frame)
+            # Later drawing (e.g. the help overlay) can cover a track.
+            if self.grid[pulse.y][pulse.x] is not cell or cell.ch == glyph:
+                continue
+            cell.ch = glyph
+            parts.append(f"\033[{pulse.y + 1};{pulse.x + 1}H")
+            if truecolor:
+                parts.append(cell.sgr())
+            parts.append(glyph)
+        if not parts:
+            return ""
+        if truecolor:
+            parts.append("\033[0m")
+        return "\033[?2026h" + "".join(parts) + "\033[?2026l"
 
     def put_text(
         self,
@@ -453,18 +513,7 @@ class Canvas:
                 state = (cell.fg, cell.bg, cell.bold, cell.dim, cell.reverse)
                 if state != cur_state:
                     if truecolor:
-                        sgr: list[str] = ["0"]
-                        if cell.bold:
-                            sgr.append("1")
-                        if cell.dim:
-                            sgr.append("2")
-                        if cell.reverse:
-                            sgr.append("7")
-                        if cell.fg is not None:
-                            sgr.append(_fg_sgr(cell.fg))
-                        if cell.bg is not None:
-                            sgr.append(_bg_sgr(cell.bg))
-                        parts.append(f"\033[{';'.join(sgr)}m")
+                        parts.append(cell.sgr())
                     cur_state = state
                 parts.append(cell.ch)
             if truecolor:

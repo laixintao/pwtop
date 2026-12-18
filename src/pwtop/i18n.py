@@ -304,8 +304,14 @@ class Strings:
     def help_close(self) -> str:
         return self._t("按任意键关闭", "Press any key to close")
 
-    @property
-    def help_rows(self) -> list[tuple[str, str]]:
+    def flow_toggle(self, show_top: bool, *, short: bool = False) -> str:
+        if short:
+            return self._t("排行/波形", "top/flow") if show_top else self._t("电池波形", "flow")
+        if show_top:
+            return self._t("切换耗电排行 / 电池净功率", "Toggle Top Consumers / Battery Flow")
+        return self._t("显示 / 隐藏电池净功率图", "Show / hide Battery Flow")
+
+    def help_rows(self, *, show_top: bool = True) -> list[tuple[str, str]]:
         return [
             ("q / Ctrl-C", self._t("退出程序", "Quit application")),
             ("r", self._t("立即刷新遥测数据", "Force immediate refresh")),
@@ -314,7 +320,7 @@ class Strings:
             ("← / →", self._t("逐点回放，按 0 返回实时", "Step through samples, 0 returns to live")),
             ("+ / -", self._t("放大 / 缩小时间轴", "Zoom in / out on the time axis")),
             ("g", self._t("切换功率图 (全部/输入/负载/电池)", "Cycle charts (All / Input / Load / Battery)")),
-            ("v", self._t("切换耗电排行 / 电池净功率", "Toggle Top Consumers / Battery Flow")),
+            ("v", self.flow_toggle(show_top)),
             ("c", self._t("复制纯文本报告到剪贴板", "Copy plain-text report to clipboard")),
             ("t", self._t("切换配色主题", "Cycle color theme")),
             ("l", self._t("切换语言 (中文 / EN)", "Toggle language (中文 / EN)")),

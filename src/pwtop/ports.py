@@ -126,9 +126,9 @@ def usb_outputs(battery: dict[str, Any], ports: tuple[PowerPort, ...]) -> tuple[
     roles = battery.get("FedDetails")
     if isinstance(roles, list) and all(o.port.number is not None for o in outputs):
         for number, role in enumerate(roles, 1):
-            port = by_number.get(number)
-            if (port and port.connected is True and not port.is_input
+            connected_port = by_number.get(number)
+            if (connected_port and connected_port.connected is True and not connected_port.is_input
                     and isinstance(role, dict) and role.get("FedPortPowerRole") == 1
-                    and not any(o.port == port for o in outputs)):
-                outputs.append(USBOutput(port))
+                    and not any(o.port == connected_port for o in outputs)):
+                outputs.append(USBOutput(connected_port))
     return tuple(outputs)
