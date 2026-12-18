@@ -6,7 +6,7 @@ import ctypes as ct
 import math
 import struct
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Iterator, Optional
 
@@ -78,7 +78,9 @@ def valid_cells(values: tuple[int, ...], pack_mv: Optional[int]) -> tuple[int, .
     return values
 
 
-def _read_sensor(io: ct.CDLL, connection: ct.c_uint32, key: str) -> Optional[float]:
+def _read_key(
+    io: ct.CDLL, connection: ct.c_uint32, key: str, sizes: tuple[int, ...],
+) -> Optional[tuple[bytes, bytes]]:
     request = _SMCKeyData(key=int.from_bytes(key.encode("ascii"), "big"))
 
     def call(command: int) -> Optional[_SMCKeyData]:
@@ -94,14 +96,20 @@ def _read_sensor(io: ct.CDLL, connection: ct.c_uint32, key: str) -> Optional[flo
 
     # Selector 2 accepts SMC commands. Read key info (9) before reading bytes (5).
     info = call(9)
-    sizes = (1,) if key == "FNum" else (2, 4)
-    if info is None or info.size not in sizes:
+    if info is None or info.size not in sizes or info.size > len(info.payload):
         return None
     request.size = info.size
     reply = call(5)
     if reply is None:
         return None
-    kind, raw = info.type.to_bytes(4, "big"), bytes(reply.payload[:info.size])
+    return info.type.to_bytes(4, "big"), bytes(reply.payload[:info.size])
+
+
+def _read_sensor(io: ct.CDLL, connection: ct.c_uint32, key: str) -> Optional[float]:
+    data = _read_key(io, connection, key, (1,) if key == "FNum" else (2, 4))
+    if data is None:
+        return None
+    kind, raw = data
     if key == "FNum":
         return raw[0] if kind == b"ui8 " else None
     if key in _CELL_KEYS:
@@ -133,6 +141,42 @@ def _iokit() -> Optional[ct.CDLL]:
 def read_power_sensors() -> dict[str, float]:
     """Read system watts and DC input sensors when available. VMs often expose none."""
     return _read_sensors(("PSTR", "PDTR", "PD0R", "VD0R", "ID0R"))
+
+
+@dataclass(frozen=True)
+class USBChannel:
+    index: int
+    controller: Optional[bytes] = field(repr=False)
+    present: Optional[bool]
+    volts: Optional[float]
+    amps: Optional[float]
+
+
+def read_usb_channels() -> tuple[USBChannel, ...]:
+    """Read the accessory output sensors. A channel index is not a port number."""
+    channels = []
+    with _connection() as smc:
+        if smc is None:
+            return ()
+
+        def measurement(key: str, limit: float) -> Optional[float]:
+            data = _read_key(*smc, key, (4,))
+            if data is None or data[0] != b"flt ":
+                return None
+            value = _decode_sensor(*data, allow_zero=True)
+            return value if value is not None and value <= limit else None
+
+        for index in range(1, 9):
+            prefix = f"D{index}"
+            identity = _read_key(*smc, prefix + "UI", (16,))
+            controller = identity[1] if identity and any(identity[1]) else None
+            flag = _read_key(*smc, prefix + "PR", (1,))
+            present = bool(flag[1][0]) if flag and flag[0] == b"ui8 " and flag[1][0] != 255 else None
+            volts = measurement(prefix + "JV", 50)
+            amps = measurement(prefix + "JI", 5)
+            if controller or present is not None or volts is not None or amps is not None:
+                channels.append(USBChannel(index, controller, present, volts, amps))
+    return tuple(channels)
 
 
 def read_battery_sensors(pack_mv: Optional[int]) -> tuple[Optional[float], tuple[int, ...]]:

@@ -12,7 +12,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from .components import ComponentPower, ComponentSampler
-from .ports import PowerPort, USBOutput, read_ports, usb_outputs
+from .ports import PowerPort, USBOutput, read_desktop_usb_outputs, read_ports, usb_outputs
 from .smc import FanSpeed, read_battery_sensors, read_fans, read_power_sensors, valid_cells
 
 
@@ -845,7 +845,8 @@ class SystemTelemetryProvider:
         snap = replace(snap, fans=read_fans())
         if snap.status == PowerStatus.NO_BATTERY:
             telemetry = (snap.telemetry or PowerTelemetry()).with_desktop_sensors(read_power_sensors())
-            return replace(snap, telemetry=telemetry)
+            outputs = read_desktop_usb_outputs(telemetry.usb_outputs)
+            return replace(snap, telemetry=replace(telemetry, usb_outputs=outputs))
 
         battery = snap.battery
         if battery is None:

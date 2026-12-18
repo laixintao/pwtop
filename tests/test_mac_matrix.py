@@ -386,7 +386,8 @@ class TestCrossMacHardwareMatrix(unittest.TestCase):
             self.assertIn("Power source: AC (no internal battery)", render_plain_text_report(snap))
             _render_and_assert_widths(self, snap, history=[])
 
-    def test_desktop_without_sensors_still_shows_live_energy_impact(self) -> None:
+    @patch("pwtop.telemetry.read_desktop_usb_outputs", return_value=())
+    def test_desktop_without_sensors_still_shows_live_energy_impact(self, _usb) -> None:
         with patch.object(SystemTelemetryProvider, "_read_sysctl", side_effect=["VirtualMac2,1", "Apple M1 (Virtual)"]):
             app = PwtopApp(SystemTelemetryProvider())
         top = "PID COMMAND %CPU POWER\n100 WindowServer 12.3 14.5\n"
@@ -405,7 +406,8 @@ class TestCrossMacHardwareMatrix(unittest.TestCase):
         self.assertNotIn("0.0W", frame)
         self.assertNotIn("Unplugged", frame)
 
-    def test_mac_mini_power_without_battery_node(self) -> None:
+    @patch("pwtop.telemetry.read_desktop_usb_outputs", return_value=())
+    def test_mac_mini_power_without_battery_node(self, _usb) -> None:
         # The GitHub Intel runner reports these SMC keys but no AppleSmartBattery or ID0R.
         with patch.object(SystemTelemetryProvider, "_read_sysctl", side_effect=["Macmini6,2", "Intel Core i7"]):
             app = PwtopApp(SystemTelemetryProvider())
@@ -430,7 +432,8 @@ class TestCrossMacHardwareMatrix(unittest.TestCase):
             self.assertNotIn(label, frame)
         self.assertRegex(frame, "[⠁-⣿]")
 
-    def test_desktop_retains_ioreg_readings_and_prefers_total_dc_input(self) -> None:
+    @patch("pwtop.telemetry.read_desktop_usb_outputs", return_value=())
+    def test_desktop_retains_ioreg_readings_and_prefers_total_dc_input(self, _usb) -> None:
         with patch.object(SystemTelemetryProvider, "_read_sysctl", return_value="Mac16,10"):
             provider = SystemTelemetryProvider()
         raw = plistlib.dumps([{"BatteryInstalled": False, "PowerTelemetryData": {"SystemLoad": 14320}}])

@@ -97,12 +97,13 @@ class TestBatterySensors(unittest.TestCase):
             self.assertEqual(battery.cell_voltages_mv, ())
             self.assertIsNone(battery.cell_spread_mv)
 
+    @patch("pwtop.telemetry.read_desktop_usb_outputs", return_value=())
     @patch("pwtop.telemetry.read_power_sensors", return_value={})
     @patch.object(SystemTelemetryProvider, "_read_sysctl", return_value="Mac")
     @patch("pwtop.telemetry.subprocess.run")
     @patch("pwtop.telemetry.ComponentSampler")
     @patch("pwtop.telemetry.read_battery_sensors")
-    def test_provider_augments_laptops_only(self, sensors, sampler, run, sysctl, desktop):
+    def test_provider_augments_laptops_only(self, sensors, sampler, run, sysctl, desktop, usb):
         run.return_value.stdout = b""
         provider = SystemTelemetryProvider()
         self.assertIsNone(provider.read_snapshot().battery)
@@ -114,6 +115,7 @@ class TestBatterySensors(unittest.TestCase):
         sampler.return_value.read.return_value = ComponentPower(4.25, 1.91, True)
         report = render_plain_text_report(provider.read_snapshot())
         desktop.assert_called_once_with()
+        usb.assert_called_once_with(())
         self.assertIn("32.4 °C", report)
         self.assertIn("4.242 V / 4.242 V / 4.241 V (spread 1 mV)", report)
         self.assertIn("CPU power (visible processes, estimate): 4.25 W", report)

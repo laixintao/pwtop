@@ -134,6 +134,14 @@ pwtop reads AppleSMC through IOKit. INPUT shows DC power inside the Mac (`PDTR` 
 `PD0R`). SYSTEM shows total system power (`PSTR`). The two can match on a Mac mini.
 Measuring AC consumption at the wall requires a separate meter.
 
+On desktop Macs, pwtop fills gaps in USB output readings using AppleSMC
+voltage and current (`DnJV` and `DnJI`). The channel number can differ from
+the port number, so pwtop uses the controller ID (`DnUI`) to find the matching
+USB-C port. It skips ambiguous matches. A device name appears when macOS
+provides one. If USB OUT is missing on a Mac mini, try connecting the device
+directly to a rear Thunderbolt port. Front ports behind an internal hub may
+lack individual power readings.
+
 Available sensors vary by model. A leading `≈` marks a calculated current or a
 wattmeter estimated from the other side of the direct power connection. If neither
 power reading is available, the meters show dashes and TOP CONSUMERS shows
@@ -170,7 +178,8 @@ USB output via USB-C 3 (right) · iPhone: 15.129 W (5.124 V × 2.952 A)
 ```
 
 Port numbers and locations come from macOS and can vary by model. Output
-watts come from `AppleSmartBattery.PowerOutDetails`. On some Macs these
+watts come from `AppleSmartBattery.PowerOutDetails` or the desktop SMC
+sensors described above. On some Macs the AppleSmartBattery
 readings refresh about once a minute. A dash means the port is supplying
 power but the reading is unavailable. A hub can expose just one reading
 for all its devices. USB output is part of system load and is deducted

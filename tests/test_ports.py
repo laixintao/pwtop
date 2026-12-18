@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import plistlib
+import struct
 import subprocess
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from unittest.mock import patch
+from uuid import UUID
 
 from pwtop.canvas import text_width
 from pwtop.device_art import device_art
 from pwtop.i18n import Strings
-from pwtop.ports import PowerPort, USBOutput, _locations, read_ports
+from pwtop.ports import PowerPort, USBOutput, _locations, read_desktop_usb_outputs, read_ports
+from pwtop.smc import USBChannel, read_usb_channels
 from pwtop.telemetry import (
-    DemoScenario, DemoTelemetryProvider, PowerConsumer, parse_battery_dict, render_plain_text_report,
+    DemoScenario, DemoTelemetryProvider, PowerConsumer, SystemTelemetryProvider, parse_battery_dict,
+    render_plain_text_report,
 )
 from pwtop.themes import THEMES
 from pwtop.widgets import DashboardState, render_dashboard
@@ -150,6 +155,131 @@ class TestPowerPorts(unittest.TestCase):
                     self.assertIn(label, text)
                 if w >= 116:
                     self.assertIn("5.12V × 2.95A", text)
+
+
+class TestDesktopUSB(unittest.TestCase):
+    identity = UUID("abcdefff-0000-1111-2222-123456789012")
+    channel = USBChannel(1, identity.bytes, True, 5.0, 2.0)
+    port = {"PortNumber": 3, "PortTypeDescription": "USB-C", "ConnectionActive": True, "SOPMfgString": "iPhone"}
+
+    def controller(self, **fields):
+        return {"UUID": str(self.identity).upper(), "IORegistryEntryChildren": [{**self.port, **fields}]}
+
+    def test_read_channels_with_missing_and_invalid_values(self):
+        def sample(value):
+            return b"flt ", struct.pack("<f", value)
+
+        data = {"D1UI": (b"hex_", self.identity.bytes), "D1JV": sample(5), "D1JI": sample(2),
+                "D1PR": (b"ui8 ", b"\x01"), "D2UI": (b"hex_", bytes(16)), "D2JV": sample(5),
+                "D2JI": sample(0), "D3JI": sample(float("nan")), "D3JV": sample(60),
+                "D4JI": sample(-1), "D4JV": (b"ui32", bytes(4)), "D4PR": (b"ui8 ", b"\xff")}
+        with patch("pwtop.smc._connection", return_value=nullcontext((None, None))), patch(
+            "pwtop.smc._read_key", side_effect=lambda io, conn, key, sizes: data.get(key)
+        ):
+            self.assertEqual(read_usb_channels(), (self.channel, USBChannel(2, None, None, 5.0, 0.0)))
+        with patch("pwtop.smc._connection", return_value=nullcontext(None)):
+            self.assertEqual(read_usb_channels(), ())
+
+    @patch("pwtop.ports._locations", return_value={3: "right"})
+    @patch("pwtop.ports.read_usb_channels", return_value=(channel,))
+    @patch("pwtop.ports._ioreg")
+    def test_empty_battery_node_shows_usb_and_counts_watts_once(self, registry, *_):
+        registry.return_value = [self.controller()]
+        with patch.object(SystemTelemetryProvider, "_read_sysctl", return_value="Mac16,10"), patch(
+            "pwtop.telemetry.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"")
+        ), patch("pwtop.telemetry.read_fans", return_value=()), patch(
+            "pwtop.telemetry.read_power_sensors", return_value={"PSTR": 14.2, "PDTR": 14.2}
+        ):
+            snapshot = SystemTelemetryProvider().read_snapshot()
+        self.assertEqual(snapshot.telemetry.usb_outputs, (USBOutput(PHONE, 10000, 5000, 2000),))
+        report = render_plain_text_report(snapshot)
+        self.assertIn("USB output via USB-C 3 (right) · iPhone: 10.000 W", report)
+        self.assertNotIn(str(self.identity), report.lower())
+        text = frame(snapshot, 144, 34)
+        for part in ("No internal battery", "USB OUT", "10.00W", "USB-C 3 Out", "~4.2W"):
+            self.assertIn(part, text)
+        self.assertEqual(snapshot.effective_system_load_w, 14.2)
+
+    @patch("pwtop.ports._locations", return_value={})
+    @patch("pwtop.ports.read_usb_channels", return_value=(channel,))
+    @patch("pwtop.ports._ioreg")
+    def test_unknown_ambiguous_disconnected_and_input_ports_are_ignored(self, registry, channels, _):
+        power_in = {"FeatureTypeDescription": "Power In",
+                    "IORegistryEntryChildren": [{"WinningPowerSourceOption": {"Watts": 90}}]}
+        for nodes in ([], [self.controller(ConnectionActive=False)], [self.controller(PortTypeDescription="MagSafe")],
+                      [self.controller(IORegistryEntryChildren=[power_in])], [self.controller(), self.controller()],
+                      [{**self.controller(), "UUID": "bad"}], [{**self.controller(), "UUID": "ab" * 16}]):
+            registry.return_value = nodes
+            self.assertEqual(read_desktop_usb_outputs(), ())
+        registry.return_value = [self.controller()]
+        for candidates in ((self.channel, replace(self.channel, index=2)), (replace(self.channel, controller=None),),
+                           (replace(self.channel, present=False, volts=0, amps=0),)):
+            channels.return_value = candidates
+            self.assertEqual(read_desktop_usb_outputs(), ())
+
+    def test_missing_current_differs_from_explicit_zero(self):
+        with patch("pwtop.ports._controller_ports", return_value={self.identity.bytes: PHONE}), patch(
+            "pwtop.ports.read_usb_channels"
+        ) as channels:
+            channels.return_value = (replace(self.channel, amps=None),)
+            self.assertEqual(read_desktop_usb_outputs(), (USBOutput(PHONE),))
+            channels.return_value = (replace(self.channel, amps=0),)
+            self.assertEqual(read_desktop_usb_outputs(), (USBOutput(PHONE, 0, 5000, 0),))
+
+    def test_usb_device_name_follows_the_port_path_across_reconnects(self):
+        # Both the SMC channel number (1) and the USB bus number (3) differ
+        # from the physical port's IORegistry location (4).
+        controller = self.controller(PortNumber=4, PortDescription="Port-USB-C@4", SOPMfgString="")
+        bus = {"UsbIOPort": "IOService:/example/Port-USB-C@4", "usb-c-port-number": 3,
+               "IORegistryEntryChildren": [{"USB Product Name": "iPhone\n"}]}
+        other = {"UsbIOPort": "IOService:/example/Port-USB-C@3",
+                 "IORegistryEntryChildren": [{"USB Product Name": "SSD"}]}
+        registries = {"AppleHPMDevice": [controller], "UsbIOPort": [other, bus], "port-location": []}
+
+        def ioreg(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, plistlib.dumps(registries[command[4]]))
+
+        _locations.cache_clear()
+        self.addCleanup(_locations.cache_clear)
+        with patch("pwtop.ports.read_usb_channels", return_value=(self.channel,)), patch(
+            "pwtop.ports.subprocess.run", side_effect=ioreg
+        ):
+            self.assertEqual(read_desktop_usb_outputs()[0].port, PowerPort(4, device="iPhone", connected=True))
+            registries["AppleHPMDevice"] = [self.controller(PortNumber=4, ConnectionActive=False)]
+            self.assertEqual(read_desktop_usb_outputs(), ())
+            registries["AppleHPMDevice"] = [controller]
+            bus["IORegistryEntryChildren"] = [{"USB Product Name": "AirPods Pro"}]
+            self.assertEqual(read_desktop_usb_outputs()[0].port.device, "AirPods Pro")
+            # A bus-powered hub can have more than one USB product on the same connector.
+            registries["UsbIOPort"].append({**other, "UsbIOPort": bus["UsbIOPort"]})
+            output, = read_desktop_usb_outputs()
+            self.assertEqual(output.port.device, "")
+            self.assertEqual(output.power_w, 10)
+
+    def test_missing_and_unnumbered_battery_readings(self):
+        with patch("pwtop.ports._controller_ports", return_value={self.identity.bytes: PHONE}), patch(
+            "pwtop.ports.read_usb_channels", return_value=(self.channel,)
+        ):
+            self.assertEqual(read_desktop_usb_outputs((USBOutput(PHONE),)), (USBOutput(PHONE, 10000, 5000, 2000),))
+            for output in (USBOutput(PHONE, 0), USBOutput(PowerPort(None), 2000)):
+                self.assertEqual(read_desktop_usb_outputs((output,)), (output,))
+
+    def test_existing_battery_meter_has_priority_on_desktops(self):
+        raw = plistlib.dumps([{**BATTERY, "BatteryInstalled": False}])
+        ssd = PowerPort(1, device="SSD", connected=True)
+        other = USBChannel(2, b"b" * 16, False, 5, 0.2)
+        with patch.object(SystemTelemetryProvider, "_read_sysctl", return_value="Mac"), patch(
+            "pwtop.telemetry.subprocess.run", return_value=subprocess.CompletedProcess([], 0, raw)
+        ), patch("pwtop.telemetry.read_fans", return_value=()), patch(
+            "pwtop.telemetry.read_power_sensors", return_value={}
+        ), patch("pwtop.telemetry.read_ports", return_value=(PHONE,)), patch(
+            "pwtop.ports.read_usb_channels", return_value=(self.channel, other)
+        ), patch("pwtop.ports._controller_ports", return_value={self.identity.bytes: PHONE, other.controller: ssd}):
+            snapshot = SystemTelemetryProvider().read_snapshot()
+        self.assertEqual(snapshot.telemetry.usb_outputs, (
+            USBOutput(PHONE, 15129, 5124, 2952), USBOutput(ssd, 1000, 5000, 200),
+        ))
+        self.assertEqual(snapshot.telemetry.usb_power_out_w, 16.129)
 
 
 class TestUSBFlow(unittest.TestCase):
